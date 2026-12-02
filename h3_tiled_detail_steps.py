@@ -8,7 +8,7 @@ updates a single shared canvas and tiles cannot drift apart.
 
 Steps above the threshold run on the full canvas as usual; that is where layout is decided.
 
-Install: copy this file into ComfyUI/custom_nodes/ and restart ComfyUI.
+Install: clone this repo into ComfyUI/custom_nodes/ (or copy this one file there) and restart ComfyUI.
 Use:     Load Diffusion Model -> H3 Tiled Detail Steps -> (guider and scheduler as before).
 
 The tile grid is worked out from whatever latent size arrives, so the node works at any canvas
@@ -30,7 +30,7 @@ LATENT_PX = 16  # H3 VAE: one latent cell is 16x16 pixels
 
 
 def tile_starts(length, tile, min_overlap):
-    """Start offsets (in latent cells, always even) of tiles covering `length`, and the tile length."""
+    """Start offsets (in latent cells; even, except the last tile on an axis with an odd number of cells) of tiles covering `length`, and the tile length."""
     if length <= tile:
         return [0], length
     count = max(2, math.ceil((length - min_overlap) / (tile - min_overlap)))
@@ -63,8 +63,9 @@ def tile_conds(c, full_h, full_w, y0, y1, x0, x1):
     """Per-tile copy of the model kwargs."""
     out = {}
     for key, value in c.items():
-        # crop any conditioning tensor that has the canvas's spatial size (masks, concat latents)
-        if torch.is_tensor(value) and value.ndim >= 2 and value.shape[-2] == full_h and value.shape[-1] == full_w:
+        # crop only latent-shaped tensors ([B, C, H, W] or [B, C, T, H, W]) whose last two dims are the canvas
+        # (masks, concat latents); lower-rank tensors such as text embeddings are never cropped by coincidence
+        if torch.is_tensor(value) and value.ndim >= 4 and value.shape[-2] == full_h and value.shape[-1] == full_w:
             value = value[..., y0:y1, x0:x1]
         out[key] = value
     payload = out.get("minimax_payload")
@@ -106,35 +107,42 @@ class H3TiledDetailSteps:
         threshold = float(tile_below_sigma)
         min_cells = float(active_above_mp) * 1e6 / (LATENT_PX * LATENT_PX)
 
+        previous = model.model_options.get("model_function_wrapper")
+
         def wrapper(apply_model, args):
-            x, t, c = args["input"], args["timestep"], args["c"]
-            sigma = float(t.flatten()[0])
-            full_h, full_w = x.shape[-2], x.shape[-1]
-            if sigma > threshold or full_h * full_w <= min_cells or (full_h <= tile and full_w <= tile):
-                return apply_model(x, t, **c)
+            def tiled_apply(x, t, **c):
+                sigma = float(t.flatten()[0])
+                full_h, full_w = x.shape[-2], x.shape[-1]
+                if sigma > threshold or full_h * full_w <= min_cells or (full_h <= tile and full_w <= tile):
+                    return apply_model(x, t, **c)
 
-            ys, th = tile_starts(full_h, tile, overlap)
-            xs, tw = tile_starts(full_w, tile, overlap)
-            logging.info("H3 tiled step at sigma %.3f: %d x %d tiles of %d x %d px",
-                         sigma, len(xs), len(ys), tw * LATENT_PX, th * LATENT_PX)
+                ys, th = tile_starts(full_h, tile, overlap)
+                xs, tw = tile_starts(full_w, tile, overlap)
+                logging.info("H3 tiled step at sigma %.3f: %d x %d tiles of %d x %d px",
+                             sigma, len(xs), len(ys), tw * LATENT_PX, th * LATENT_PX)
 
-            out = None
-            total = None
-            wy = wx = None
-            for iy, y0 in enumerate(ys):
-                for ix, x0 in enumerate(xs):
-                    y1, x1 = y0 + th, x0 + tw
-                    pred = apply_model(x[..., y0:y1, x0:x1], t, **tile_conds(c, full_h, full_w, y0, y1, x0, x1))
-                    if out is None:
-                        out = torch.zeros(tuple(x.shape), device=pred.device, dtype=pred.dtype)
-                        total = torch.zeros((full_h, full_w), device=pred.device, dtype=pred.dtype)
-                        wy = axis_weights(ys, th, pred.device, pred.dtype)
-                        wx = axis_weights(xs, tw, pred.device, pred.dtype)
-                    weight = wy[iy][:, None] * wx[ix][None, :]
-                    out[..., y0:y1, x0:x1] += pred * weight
-                    total[y0:y1, x0:x1] += weight
-                    del pred
-            return out / total
+                out = None
+                total = None
+                wy = wx = None
+                for iy, y0 in enumerate(ys):
+                    for ix, x0 in enumerate(xs):
+                        y1, x1 = y0 + th, x0 + tw
+                        pred = apply_model(x[..., y0:y1, x0:x1], t, **tile_conds(c, full_h, full_w, y0, y1, x0, x1))
+                        if out is None:
+                            out = torch.zeros(tuple(x.shape), device=pred.device, dtype=pred.dtype)
+                            total = torch.zeros((full_h, full_w), device=pred.device, dtype=pred.dtype)
+                            wy = axis_weights(ys, th, pred.device, pred.dtype)
+                            wx = axis_weights(xs, tw, pred.device, pred.dtype)
+                        weight = wy[iy][:, None] * wx[ix][None, :]
+                        out[..., y0:y1, x0:x1] += pred * weight
+                        total[y0:y1, x0:x1] += weight
+                        del pred
+                return out / total
+
+            # the earlier wrapper stays outermost: it sees the full canvas as it would without this node
+            if previous is not None:
+                return previous(tiled_apply, args)
+            return tiled_apply(args["input"], args["timestep"], **args["c"])
 
         patched = model.clone()
         patched.set_model_unet_function_wrapper(wrapper)
