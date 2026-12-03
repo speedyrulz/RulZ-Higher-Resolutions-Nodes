@@ -592,3 +592,221 @@ def test_missing_comfy_module_falls_back(h3, monkeypatch, caplog, opts):
     assert len(warnings) == 1
     out = call(make_wrapper(h3), Recorder(), x)
     assert torch.allclose(out, x * 2.0, atol=1e-5)
+
+
+# ---- packed audio+video latents (p-h3-image) ----
+
+AUDIO_T = 6
+
+
+def make_packed(h3, B=1, H=14, W=21, T=1, audio_t=AUDIO_T, seed=0):
+    g = torch.Generator().manual_seed(seed)
+    video = torch.randn(B, 3, T, H, W, generator=g)
+    audio = torch.randn(B, 2, 2, audio_t, generator=g)
+    shapes = [video.shape, audio.shape]
+    return h3.pack_streams([video, audio]), shapes, video, audio
+
+
+class PackedRecorder:
+    """Fake apply_model on a packed tensor; position independent unless `audio_fn` is given."""
+
+    def __init__(self, fn=lambda x: x * 0.5 + 1.0):
+        self.fn = fn
+        self.calls = []
+
+    def __call__(self, x, t, **c):
+        self.calls.append((x, t, c))
+        return self.fn(x)
+
+
+def test_pack_unpack_round_trip(h3):
+    for B in (1, 2):
+        x, shapes, video, audio = make_packed(h3, B=B)
+        assert x.shape == (B, 1, video[0].numel() + audio[0].numel())
+        parts = h3.unpack_streams(x, shapes)
+        assert torch.equal(parts[0], video) and torch.equal(parts[1], audio)
+        assert torch.equal(h3.pack_streams(parts), x)
+    # the tensor's own batch wins over the batch in the shapes
+    x, shapes, video, audio = make_packed(h3, B=2)
+    odd_shapes = [torch.Size([1] + list(s)[1:]) for s in shapes]
+    parts = h3.unpack_streams(x, odd_shapes)
+    assert parts[0].shape == video.shape and parts[1].shape == audio.shape
+
+
+@pytest.mark.parametrize("hw", [(14, 21), (16, 16), (15, 10), (7, 30)])
+@pytest.mark.parametrize("B", [1, 2])
+def test_packed_tiled_equals_untiled(h3, hw, B):
+    x, shapes, _, _ = make_packed(h3, B=B, H=hw[0], W=hw[1])
+    model = PackedRecorder()
+    out = call(make_wrapper(h3), model, x, c={"latent_shapes": shapes})
+    assert len(model.calls) > 1
+    assert out.shape == x.shape
+    assert torch.allclose(out, x * 0.5 + 1.0, atol=1e-5)
+
+
+def test_packed_tile_calls(h3):
+    x, shapes, video, audio = make_packed(h3, B=2)
+    orig_shapes = list(shapes)
+    orig_entries = list(shapes)
+    mask = torch.rand(2, 1, 1, 14, 21)
+    text = torch.randn(2, 5, 4)
+    other = torch.randn(2, 1, 1, 14, 20)
+    c = {"latent_shapes": shapes, "denoise_mask": mask, "c_crossattn": text, "other": other,
+         "minimax_payload": {"seed": 1, "layout": "full"}}
+    model = PackedRecorder()
+    call(make_wrapper(h3), model, x, c=c)
+    ys, th = h3.tile_starts(14, 4, 2)
+    xs, tw = h3.tile_starts(21, 4, 2)
+    positions = [(y, xx) for y in ys for xx in xs]
+    assert len(model.calls) == len(positions) > 1
+    for (y0, x0), (tx, _, tc) in zip(positions, model.calls):
+        ts = tc["latent_shapes"]
+        assert isinstance(ts, list) and all(isinstance(s, torch.Size) for s in ts)
+        assert ts[0] == torch.Size([2, 3, 1, th, tw]) and ts[1] == audio.shape
+        parts = h3.unpack_streams(tx, ts)
+        assert torch.equal(parts[0], video[..., y0:y0 + th, x0:x0 + tw])
+        assert torch.equal(parts[1], audio)
+        # video denoise mask of the canvas size is cropped; non-canvas conds are not
+        assert torch.equal(tc["denoise_mask"], mask[..., y0:y0 + th, x0:x0 + tw])
+        assert tc["c_crossattn"] is text and tc["other"] is other
+        assert tc["minimax_payload"]["layout"] is None
+    # the caller's list and entries are untouched
+    assert c["latent_shapes"] is shapes and shapes == orig_shapes
+    assert all(a is b for a, b in zip(shapes, orig_entries))
+    assert shapes[0] == video.shape and shapes[1] == audio.shape
+    assert c["minimax_payload"]["layout"] == "full"
+
+
+def test_packed_audio_is_mean_over_tiles(h3):
+    x, shapes, video, audio = make_packed(h3)
+    counter = {"n": 0}
+
+    def fake(tx, t, **tc):
+        counter["n"] += 1
+        parts = h3.unpack_streams(tx, tc["latent_shapes"])
+        return h3.pack_streams([parts[0] * 2.0, torch.full_like(parts[1], float(counter["n"]))])
+
+    out = call(make_wrapper(h3), fake, x, c={"latent_shapes": shapes})
+    n = counter["n"]
+    assert n > 1
+    got_video, got_audio = h3.unpack_streams(out, shapes)
+    assert torch.allclose(got_video, video * 2.0, atol=1e-5)
+    assert torch.allclose(got_audio, torch.full_like(audio, (n + 1) / 2.0), atol=1e-5)
+
+
+def _warnings(caplog):
+    return [r for r in caplog.records if r.levelname == "WARNING"]
+
+
+@pytest.mark.parametrize("case", ["frames", "keyframe", "sum", "no_shapes_3d", "one_shape_3d", "two_rows",
+                                  "not_audio"])
+def test_packed_pass_through_with_one_warning(h3, caplog, case):
+    x, shapes, video, audio = make_packed(h3)
+    c = {"latent_shapes": shapes}
+    if case == "two_rows":
+        # [B, 2, N] whose per-row counts add up: must not be unpacked
+        x = torch.cat([x[..., : x.shape[-1] // 2], x[..., x.shape[-1] // 2:]], dim=1)
+        c["latent_shapes"] = [torch.Size([1, 3, 1, 7, 21]), torch.Size([1, 2, 2, AUDIO_T // 2])]
+    elif case == "not_audio":
+        # a second 5-D stream (another multi-stream model) is not p-h3-image's audio
+        x = h3.pack_streams([video, video])
+        c["latent_shapes"] = [video.shape, video.shape]
+    elif case == "frames":
+        x, shapes, _, _ = make_packed(h3, T=2)
+        c = {"latent_shapes": shapes}
+    elif case == "keyframe":
+        c["minimax_payload"] = {"keyframes": [{"latent": torch.zeros(1)}]}
+    elif case == "sum":
+        c["latent_shapes"] = [torch.Size([1, 3, 1, 14, 20]), audio.shape]
+    elif case == "no_shapes_3d":
+        c = {}
+    else:
+        c = {"latent_shapes": [shapes[0]]}
+    model = PackedRecorder()
+    with caplog.at_level("INFO"):
+        out = call(make_wrapper(h3), model, x, c=c)
+    assert len(model.calls) == 1 and model.calls[0][0] is x
+    assert model.calls[0][2].get("latent_shapes") is c.get("latent_shapes")
+    assert torch.equal(out, x * 0.5 + 1.0)
+    assert len(_warnings(caplog)) == 1
+
+
+def test_packed_keyframe_without_latent_is_tiled(h3):
+    x, shapes, _, _ = make_packed(h3)
+    model = PackedRecorder()
+    call(make_wrapper(h3), model, x, c={"latent_shapes": shapes,
+                                        "minimax_payload": {"keyframes": [{"latent": None}]}})
+    assert len(model.calls) > 1
+
+
+@pytest.mark.parametrize("case", ["sigma", "megapixels", "single_tile"])
+def test_packed_pass_through_untiled(h3, caplog, case):
+    x, shapes, _, _ = make_packed(h3)
+    kwargs, sigma = {}, 0.3
+    if case == "sigma":
+        sigma = 0.9
+    elif case == "megapixels":
+        kwargs["active_mp"] = 1.0
+    else:
+        x, shapes, _, _ = make_packed(h3, H=4, W=3)
+    model = PackedRecorder()
+    with caplog.at_level("INFO"):
+        out = call(make_wrapper(h3, **kwargs), model, x, sigma=sigma, c={"latent_shapes": shapes})
+    assert len(model.calls) == 1 and model.calls[0][0] is x
+    assert model.calls[0][2]["latent_shapes"] is shapes
+    assert torch.equal(out, x * 0.5 + 1.0)
+    assert not _warnings(caplog)
+
+
+@pytest.mark.parametrize("opts", [{"tile_positions": "full canvas"}, {"reference_images": "crop to tile"},
+                                  {"tile_positions": "full canvas", "reference_images": "crop to tile"}])
+def test_packed_options_fall_back_to_defaults(h3, caplog, opts):
+    x, shapes, video, audio = make_packed(h3)
+    payload = {"seed": 1, "layout": "full", "refs": [image_ref(14, 21)]}
+    c = {"latent_shapes": shapes, "minimax_payload": payload, "c_crossattn": torch.randn(1, 5, 4)}
+    patched = h3.H3TiledDetailSteps().patch(FakePatcher(), 0.6, 64, 32, 0.0, **opts)[0]
+    wrapper = patched.model_options["model_function_wrapper"]
+    ref_model = PackedRecorder()
+    with caplog.at_level("INFO"):
+        out = call(wrapper, ref_model, x, c=c)
+    notes = [r for r in caplog.records if "not available for the audio+video model" in r.getMessage()]
+    assert len(notes) == 1 and notes[0].levelname == "INFO"
+    default_model = PackedRecorder()
+    default = call(make_wrapper(h3), default_model, x, c=c)
+    assert torch.equal(out, default)
+    assert len(ref_model.calls) == len(default_model.calls)
+    for (_, _, a), (_, _, b) in zip(ref_model.calls, default_model.calls):
+        assert a["minimax_payload"]["layout"] is None and b["minimax_payload"]["layout"] is None
+        assert a["minimax_payload"]["refs"] is payload["refs"]
+        assert a["latent_shapes"] == b["latent_shapes"]
+
+
+def test_packed_progress(h3, fake_comfy):
+    x, shapes, _, _ = make_packed(h3)
+    n = n_tiles_for(h3)
+    c = sched_c()
+    c["latent_shapes"] = shapes
+    call(make_wrapper(h3), PackedRecorder(), x, sigma=0.534, c=c)
+    assert len(fake_comfy.instances) == 1
+    updates = fake_comfy.instances[0].updates
+    assert [(v, t) for v, t, _ in updates] == [(4 * n + i, 6 * n) for i in range(1, n + 1)]
+
+
+def test_packed_tile_log_lines(h3, caplog):
+    x, shapes, _, _ = make_packed(h3)
+    n = n_tiles_for(h3)
+    with caplog.at_level("INFO"):
+        call(make_wrapper(h3), PackedRecorder(), x, sigma=0.534, c={"latent_shapes": shapes})
+    messages = [r.getMessage() for r in caplog.records]
+    assert sum(m.startswith("H3 tiled step at sigma 0.534:") for m in messages) == 1
+    assert sum(m.startswith("H3 tile ") for m in messages) == n
+
+
+def test_three_d_without_shapes_passes_through(h3, caplog):
+    x = torch.randn(1, 1, 50)
+    model = Recorder()
+    with caplog.at_level("INFO"):
+        out = call(make_wrapper(h3), model, x)
+    assert len(model.calls) == 1 and model.calls[0][0] is x
+    assert torch.equal(out, x * 2.0)
+    assert len(_warnings(caplog)) == 1

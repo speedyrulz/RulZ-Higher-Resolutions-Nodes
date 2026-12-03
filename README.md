@@ -1,6 +1,6 @@
 # MiniMax H3 Image Tiled Detail Steps
 
-ComfyUI model patch node (`H3 Tiled Detail Steps`) for generating very large images natively with MiniMax H3 Image.
+ComfyUI model patch node (`H3 Tiled Detail Steps`) for generating very large images natively with MiniMax H3 Image (and p-h3-image, see below).
 
 The node and original workflows are by q5sys ([q5sys/minimax-h3-image-100mpx-and-beyond](https://github.com/q5sys/minimax-h3-image-100mpx-and-beyond)). This repository is a fork with fixes, tests, documentation, and an additional example workflow.
 
@@ -92,6 +92,19 @@ Inputs for `H3 Tiled Detail Steps` (`H3TiledDetailSteps`):
 | `active_above_mp` | `FLOAT` (optional) | `24.0` | `0.0` to `1000.0` (`0.5`) | Canvases at or below this many megapixels run normally with no tiling. The model's own range ends at about 20 MP, so the node can remain in the workflow at every size. |
 | `tile_positions` | combo (optional) | `tile` | `tile`, `full canvas` | `tile` (the original behaviour) positions each tile for the model as a picture of its own. `full canvas` gives each tile the positions it has in the whole picture. The model spreads its positions over the whole picture, so with `full canvas` a tile's tokens sit closer together than the model's usual spacing (about 1.5x at 36 MP, 3.5x at 200 MP, 5x at 400 MP), the same spacing the full-canvas steps already use. Tested: slightly softer at 36 MP and clearly worse at 200 MP (see Option comparisons), so leave it at `tile`. |
 | `reference_images` | combo (optional) | `whole` | `whole`, `crop to tile` | For edits with reference images (`MiniMaxH3ImageConditioning` with `images`). `whole` (the original behaviour) gives every tile every reference image whole. `crop to tile` gives each tile only the matching part of each reference latent (the reference picture as the model sees it in pixels) whose aspect ratio matches the canvas within 2 %; other references stay whole. The text encoder has already seen each picture whole, and that part cannot be cropped per tile. Tested at 36 MP: almost no difference from `whole` (see Option comparisons). |
+
+## p-h3-image
+
+The node also works with p-h3-image (`p-h3-image_*.safetensors`, conditioned with `PH3ImageConditioning`). p-h3-image runs on ComfyUI's audio and video MiniMax H3 model, so its latent carries a small audio part next to the picture. The node tiles only the picture and gives every tile the audio part whole; the tiles' pictures are blended as for H3 Image, and their audio parts are averaged.
+
+- **Steps:** p-h3-image workflows use their own schedule (for example 8 `beta` steps), so the sigma values differ from the H3 Image list above. The console line `H3 tiled step at sigma ...` shows which steps run on tiles; set `tile_below_sigma` from those values.
+- **Not tiled:** multi-frame video and image-to-video renders with keyframe images run untiled, with a warning in the console.
+- **Options:** `tile_positions = full canvas` and `reference_images = crop to tile` have no effect on p-h3-image; the node logs a note and uses the defaults.
+- **Edits:** `PH3ImageConditioning` scales reference images to the canvas area at most, so large reference photos stay large, and every tile carries every reference whole. Tiling saves less memory on edits with big references than on text-to-image.
+
+Before this version, the node failed on p-h3-image with an error like `shape '[1, 24, 1, 382, 256]' is invalid for input of size 256`.
+
+Checked on CPU only: the tests and a check through ComfyUI's own p-h3-image model code with a small stand-in network. Not yet run on a GPU.
 
 ## Tested results
 
