@@ -319,3 +319,276 @@ def test_format_duration(h3):
     assert h3.format_duration(59.4) == "59 s"
     assert h3.format_duration(166) == "2 min 46 s"
     assert h3.format_duration(120) == "2 min 0 s"
+
+
+# ---- tile_positions / reference_images (F3, F5) ------------------------------------------------------------
+# The real PackedLayout needs ComfyUI. This fake mirrors the parts the node relies on, copied from
+# comfy/ldm/minimax/model.py (ComfyUI 0.46.0): _axis_from_sqrt_area, _frame_grid, and PackedLayout for
+# [text | image references | target video]. It was also checked against the real classes in WSL (CPU only).
+import math
+import types
+
+
+def _fake_axis(dim, patch, sqrt_area):
+    ratio = dim / sqrt_area
+    n = dim // patch
+    return (torch.arange(n, dtype=torch.float64) * (ratio / n) + (1.0 - ratio) / 2.0) * 32.0
+
+
+def _fake_frame_grid(h, w):
+    area = math.sqrt(h * w)
+    hh, ww = torch.meshgrid(_fake_axis(h, 2, area), _fake_axis(w, 2, area), indexing="ij")
+    return torch.stack([hh.reshape(-1), ww.reshape(-1)], dim=-1)
+
+
+class FakePackedLayout:
+    def __init__(self, text_len, latent_t, latent_h, latent_w, audio_t, keyframes=None, refs=None):
+        assert audio_t == 0 and not keyframes
+        segments, pos = [("text", text_len)], []
+        g = torch.zeros(text_len, 3, dtype=torch.float64)
+        g[:, 0] = torch.arange(text_len, dtype=torch.float64)
+        pos.append(g)
+        cursor = float(text_len) + float(len(refs or ()))
+        cur = float(text_len)
+        for blk in refs or ():
+            frame = _fake_frame_grid(blk["latent_h"], blk["latent_w"])
+            g = torch.empty(frame.shape[0], 3, dtype=torch.float64)
+            g[:, 0] = cur
+            g[:, 1:] = frame
+            segments.append(("ref_img", frame.shape[0]))
+            pos.append(g)
+            cur += 1.0
+        frame = _fake_frame_grid(latent_h, latent_w)
+        g = torch.empty(latent_t, frame.shape[0], 3, dtype=torch.float64)
+        g[:, :, 0] = cursor
+        g[:, :, 1:] = frame[None]
+        segments.append(("video", latent_t * frame.shape[0]))
+        pos.append(g.reshape(-1, 3))
+        self.position_ids = torch.cat(pos)
+        self.signature = (text_len, latent_t, latent_h, latent_w, audio_t)
+        self.segments, off = [], 0
+        for kind, n in segments:
+            self.segments.append((off, off + n, kind))
+            off += n
+        self.seq_len = off
+
+
+@pytest.fixture
+def fake_minimax(monkeypatch):
+    pkg = types.ModuleType("comfy")
+    mod = types.ModuleType("comfy.ldm.minimax.model")
+    mod.PackedLayout = FakePackedLayout
+    for name, m in (("comfy", pkg), ("comfy.ldm", types.ModuleType("comfy.ldm")),
+                    ("comfy.ldm.minimax", types.ModuleType("comfy.ldm.minimax")),
+                    ("comfy.ldm.minimax.model", mod)):
+        monkeypatch.setitem(sys.modules, name, m)
+    return mod
+
+
+TEXT_LEN = 5
+
+
+def make_payload(refs=(), layout="default"):
+    refs = list(refs)
+    payload = {"seed": 1, "refs": refs, "cond_video_latents": [r["latent"] for r in refs], "cond_audio_latents": []}
+    payload["layout"] = None if layout is None else object()
+    return payload
+
+
+def image_ref(h, w):
+    return {"kind": "image", "latent_h": h, "latent_w": w, "latent": torch.randn(1, 24, 1, h, w)}
+
+
+def run_tiles(h3, x, payload, **opts):
+    """Run the node with the options; return the per-tile kwargs of every model call."""
+    model = FakePatcher({})
+    patched = h3.H3TiledDetailSteps().patch(model, 0.6, 64, 32, 0.0, **opts)[0]
+    wrapper = patched.model_options["model_function_wrapper"]
+    rec = Recorder()
+    c = {"c_crossattn": torch.randn(1, TEXT_LEN, 8), "minimax_payload": payload}
+    call(wrapper, rec, x, c=c)
+    return [cc for _, _, cc in rec.calls], rec
+
+
+def check_window(got, full_h, full_w, y0, x0, th, tw):
+    """Even starts: bit-equal to the full canvas grid cropped to the window. Odd starts: the same formula at half-patch offsets."""
+    hp, wp = (full_h + 1) // 2 * 2, (full_w + 1) // 2 * 2
+    want = true_window(full_h, full_w, y0, x0, th, tw)
+    if y0 % 2 == 0 and x0 % 2 == 0:
+        full = _fake_frame_grid(hp, wp).reshape(hp // 2, wp // 2, 2)
+        want = full[y0 // 2:y0 // 2 + th // 2, x0 // 2:x0 // 2 + tw // 2].reshape(-1, 2)
+        assert torch.equal(got, want)
+    else:
+        assert torch.allclose(got, want, rtol=0, atol=1e-12)
+
+
+def true_window(full_h, full_w, y0, x0, th, tw):
+    hp, wp = (full_h + 1) // 2 * 2, (full_w + 1) // 2 * 2
+    area = math.sqrt(hp * wp)
+    # reference value: the real full-canvas grid; odd starts sit half a patch in
+    ys = (torch.arange(th // 2, dtype=torch.float64) + y0 / 2.0) * (2.0 / area) + (1.0 - hp / area) / 2.0
+    xs = (torch.arange(tw // 2, dtype=torch.float64) + x0 / 2.0) * (2.0 / area) + (1.0 - wp / area) / 2.0
+    hh, ww = torch.meshgrid(ys * 32.0, xs * 32.0, indexing="ij")
+    return torch.stack([hh.reshape(-1), ww.reshape(-1)], dim=-1)
+
+
+def test_defaults_unchanged(h3, fake_minimax):
+    x = torch.randn(1, 3, 1, 14, 21)
+    ref = image_ref(14, 21)
+    payload = make_payload([ref])
+    kwargs, _ = run_tiles(h3, x, payload)
+    assert len(kwargs) > 1
+    for c in kwargs:
+        assert c["minimax_payload"]["layout"] is None
+        assert c["minimax_payload"]["refs"][0] is ref
+        assert c["minimax_payload"]["cond_video_latents"][0] is ref["latent"]
+    # explicit defaults behave the same
+    kwargs2, _ = run_tiles(h3, x, payload, tile_positions="tile", reference_images="whole")
+    assert all(c["minimax_payload"]["layout"] is None for c in kwargs2)
+
+
+def test_input_types_optional_after_active_above_mp(h3):
+    inputs = h3.H3TiledDetailSteps.INPUT_TYPES()
+    assert list(inputs["optional"]) == ["active_above_mp", "tile_positions", "reference_images"]
+    assert inputs["optional"]["tile_positions"][1]["default"] == "tile"
+    assert inputs["optional"]["reference_images"][1]["default"] == "whole"
+
+
+@pytest.mark.parametrize("hw", [(14, 21), (16, 16), (15, 10)])
+def test_full_canvas_positions(h3, fake_minimax, hw):
+    full_h, full_w = hw
+    x = torch.randn(1, 3, 1, full_h, full_w)
+    payload = make_payload([image_ref(6, 8)])
+    kwargs, rec = run_tiles(h3, x, payload, tile_positions="full canvas")
+    ys, th = h3.tile_starts(full_h, 4, 2)
+    xs, tw = h3.tile_starts(full_w, 4, 2)
+    tiles = [(y, xx) for y in ys for xx in xs]
+    assert len(kwargs) == len(tiles) > 1
+    assert any(xx % 2 for _, xx in tiles) or any(y % 2 for y, _ in tiles) or hw == (16, 16)
+    for (y0, x0), c, (tx, _, _) in zip(tiles, kwargs, rec.calls):
+        layout = c["minimax_payload"]["layout"]
+        plain = FakePackedLayout(TEXT_LEN, 1, th, tw, 0, refs=payload["refs"])
+        # the model accepts the layout: signature equals what _forward computes for the padded tile
+        assert layout.signature == (TEXT_LEN, 1, (tx.shape[3] + 1) // 2 * 2, (tx.shape[4] + 1) // 2 * 2, 0)
+        a, b, kind = layout.segments[-1]
+        assert kind == "video"
+        check_window(layout.position_ids[a:b, 1:3], full_h, full_w, y0, x0, th, tw)
+        assert torch.equal(layout.position_ids[a:b, 0], plain.position_ids[a:b, 0])
+        # text and reference rows keep their positions
+        assert torch.equal(layout.position_ids[:a], plain.position_ids[:a])
+    # the caller's payload keeps its layout object
+    assert payload["layout"] is not None and not isinstance(payload["layout"], FakePackedLayout)
+
+
+def test_full_canvas_odd_tile_logged(h3, fake_minimax, caplog):
+    x = torch.randn(1, 3, 1, 14, 21)  # 21 cells: the last tile starts at an odd cell
+    with caplog.at_level("INFO"):
+        run_tiles(h3, x, make_payload(), tile_positions="full canvas")
+    assert sum("odd latent cell" in r.getMessage() for r in caplog.records) == 1
+
+
+def test_reference_crop(h3, fake_minimax, caplog):
+    x = torch.randn(1, 3, 1, 16, 24)
+    match = image_ref(16, 24)             # same size as the canvas
+    small = image_ref(8, 12)              # half size, same aspect
+    wide = image_ref(10, 40)              # different aspect: stays whole
+    video = {"kind": "video", "latent_h": 16, "latent_w": 24, "latent_t": 1, "ref_audio_t": 0, "latent": torch.randn(1, 24, 1, 16, 24)}
+    refs = [match, small, wide, video]
+    payload = make_payload(refs)
+    before = (list(payload["refs"]), list(payload["cond_video_latents"]), [dict(r) for r in refs])
+    with caplog.at_level("INFO"):
+        kwargs, rec = run_tiles(h3, x, payload, reference_images="crop to tile")
+    ys, th = h3.tile_starts(16, 4, 2)
+    xs, tw = h3.tile_starts(24, 4, 2)
+    tiles = [(y, xx) for y in ys for xx in xs]
+    for (y0, x0), c in zip(tiles, kwargs):
+        p = c["minimax_payload"]
+        r_match, r_small, r_wide, r_video = p["refs"]
+        # same size as the canvas: the window itself
+        assert (r_match["latent_h"], r_match["latent_w"]) == (th, tw)
+        assert torch.equal(r_match["latent"], match["latent"][..., y0:y0 + th, x0:x0 + tw])
+        # half size: window scaled by 0.5 and rounded to even cells, at least 2 per side
+        sy0, sy1 = int(round(y0 * 0.25)) * 2, int(round((y0 + th) * 0.25)) * 2
+        sy1 = 8 if y0 + th >= 16 else sy1
+        sx1 = 12 if x0 + tw >= 24 else int(round((x0 + tw) * 0.25)) * 2
+        sx0 = int(round(x0 * 0.25)) * 2
+        assert r_small["latent_h"] == max(2, sy1 - sy0) and r_small["latent_w"] == max(2, sx1 - sx0)
+        assert r_small["latent_h"] % 2 == 0 and r_small["latent_w"] % 2 == 0
+        assert r_small["latent"].shape[-2:] == (r_small["latent_h"], r_small["latent_w"])
+        assert torch.equal(r_small["latent"], small["latent"][..., sy0:sy0 + r_small["latent_h"], sx0:sx0 + r_small["latent_w"]])
+        # mismatched aspect and the video block stay whole (same objects)
+        assert r_wide is wide and r_video is video
+        # cond_video_latents follow the refs in order
+        assert len(p["cond_video_latents"]) == 4
+        for blk, z in zip(p["refs"], p["cond_video_latents"]):
+            assert z.shape[-2:] == (blk["latent_h"], blk["latent_w"])
+        assert p["cond_video_latents"][2] is wide["latent"] and p["cond_video_latents"][3] is video["latent"]
+        # the layout the node would otherwise rebuild matches the cropped refs
+        layout = p["layout"]
+        assert layout.signature[2:4] == (th, tw)
+        ref_rows = [b - a for a, b, k in layout.segments if k == "ref_img"]
+        assert ref_rows[0] == (th // 2) * (tw // 2)
+    # caller's payload, blocks and latents are untouched
+    assert payload["refs"] == before[0] and all(a is b for a, b in zip(payload["refs"], before[0]))
+    assert all(a is b for a, b in zip(payload["cond_video_latents"], before[1]))
+    for r, saved in zip(refs, before[2]):
+        assert r == saved or all(r[k] is saved[k] for k in r)
+    messages = [r.getMessage() for r in caplog.records]
+    assert sum("reference 3 stays whole" in m for m in messages) == 1
+    assert sum("reference 4 stays whole" in m for m in messages) == 1
+
+
+def test_reference_crop_min_two_cells(h3, fake_minimax):
+    x = torch.randn(1, 3, 1, 14, 14)
+    ref = image_ref(6, 6)  # 6 / 14 of a 4-cell tile is under 2 cells: at least 2 are kept
+    kwargs, _ = run_tiles(h3, x, make_payload([ref]), reference_images="crop to tile")
+    assert len(kwargs) > 1
+    for c in kwargs:
+        blk = c["minimax_payload"]["refs"][0]
+        assert blk["latent_h"] >= 2 and blk["latent_w"] >= 2
+        assert blk["latent_h"] % 2 == 0 and blk["latent_w"] % 2 == 0
+        assert blk["latent"].shape[-2:] == (blk["latent_h"], blk["latent_w"])
+
+
+def test_full_canvas_and_crop_together(h3, fake_minimax):
+    x = torch.randn(1, 3, 1, 14, 21)
+    ref = image_ref(8, 12)  # 12 / 8 = 1.5 vs 21 / 14 = 1.5
+    payload = make_payload([ref])
+    kwargs, _ = run_tiles(h3, x, payload, tile_positions="full canvas", reference_images="crop to tile")
+    ys, th = h3.tile_starts(14, 4, 2)
+    xs, tw = h3.tile_starts(21, 4, 2)
+    tiles = [(y, xx) for y in ys for xx in xs]
+    full_ref_grid = _fake_frame_grid(8, 12).reshape(4, 6, 2)
+    for (y0, x0), c in zip(tiles, kwargs):
+        p = c["minimax_payload"]
+        blk = p["refs"][0]
+        layout = p["layout"]
+        ra, rb, _ = layout.segments[1]
+        assert rb - ra == (blk["latent_h"] // 2) * (blk["latent_w"] // 2)
+        scale_y, scale_x = 8 / 14, 12 / 21
+        ry0 = min(max(int(round(y0 * scale_y / 2.0)) * 2, 0), 6)
+        rx0 = min(max(int(round(x0 * scale_x / 2.0)) * 2, 0), 10)
+        want = full_ref_grid[ry0 // 2:ry0 // 2 + blk["latent_h"] // 2, rx0 // 2:rx0 // 2 + blk["latent_w"] // 2].reshape(-1, 2)
+        assert torch.equal(layout.position_ids[ra:rb, 1:3], want)
+        a, b, _ = layout.segments[-1]
+        check_window(layout.position_ids[a:b, 1:3], 14, 21, y0, x0, th, tw)
+    assert payload["refs"][0] is ref
+
+
+@pytest.mark.parametrize("opts", [{"tile_positions": "full canvas"}, {"reference_images": "crop to tile"}])
+def test_missing_comfy_module_falls_back(h3, monkeypatch, caplog, opts):
+    monkeypatch.setitem(sys.modules, "comfy", None)
+    monkeypatch.setitem(sys.modules, "comfy.ldm.minimax.model", None)
+    x = torch.randn(1, 3, 1, 14, 21)
+    ref = image_ref(14, 21)
+    payload = make_payload([ref])
+    with caplog.at_level("INFO"):
+        kwargs, rec = run_tiles(h3, x, payload, **opts)
+    assert len(kwargs) == n_tiles_for(h3)
+    for c in kwargs:
+        assert c["minimax_payload"]["layout"] is None
+        assert c["minimax_payload"]["refs"][0] is ref
+    warnings = [r for r in caplog.records if r.levelname == "WARNING" and "not available" in r.getMessage()]
+    assert len(warnings) == 1
+    out = call(make_wrapper(h3), Recorder(), x)
+    assert torch.allclose(out, x * 2.0, atol=1e-5)

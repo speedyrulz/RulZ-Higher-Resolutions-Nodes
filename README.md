@@ -49,10 +49,11 @@ The workflows live in `example_workflows/`. ComfyUI lists a node pack's `example
 | `200mpx_clean.json` | One pass: the whole image at the target size | 200 MP (14144 x 14144) | First three steps run on the full 200 MP canvas; failed on a 16 GB card (see Tested results). |
 | `400mpx_clean.json` | Two stages: 100 MP base, enlarged 2x, then last three steps on tiles | about 400 MP (19968 x 19968) | Tested on a 16 GB card (about 40 min). |
 | `200mpx_two_stage_16gb.json` | Same two-stage graph with a 50 MP base | about 200 MP (14144 x 14144) | Tested on a 16 GB card. |
+| `100mpx_one_pass_tile_prompt.json` | One pass at 100 MP, with a separate subject-free prompt for the tiled steps | 100 MP (9984 x 9984) | Not yet tested. |
 
 ### Sizing and two-stage rendering
 
-In all three workflows, target dimensions are controlled by the **Resolution Fix** node (aspect ratio and megapixels). In the two-stage workflows, that megapixel value is the **base** size, not the final size:
+In all four workflows, target dimensions are controlled by the **Resolution Fix** node (aspect ratio and megapixels). In the two-stage workflows, that megapixel value is the **base** size, not the final size:
 
 `final megapixels = base megapixels x scale x scale`
 
@@ -66,6 +67,18 @@ Stage 2 uses its own prompt, which is sent to every tile. A prompt that names a 
 
 Leave **H3 Tiled Detail Steps** at `tile_below_sigma = 0.80` in these workflows.
 
+### Tile prompt in a one-pass workflow
+
+In a one-pass workflow the tiled steps (sigma `0.750`, `0.534`, `0.233`) would use the main prompt, which names the subject, so tiles can draw extra copies of it in empty areas. `100mpx_one_pass_tile_prompt.json` avoids this with two prompts and ComfyUI's built-in nodes, with no extra node code:
+
+- The main prompt runs only on the full-canvas steps (sigma `1.0`, `0.968`, `0.888`).
+- A second, subject-free prompt (the tile prompt) runs only on the tiled steps.
+- Each prompt goes through a **ConditioningSetTimestepRange** node (main `0.0` to `0.417`, tile `0.417` to `1.0`), and a **ConditioningCombine** node feeds the guider.
+
+The switch is at `0.417` because on the six-step H3 Image schedule this percent is sigma `0.819`, halfway between `0.888` (last full-canvas step) and `0.750` (first tiled step). It sits just above `tile_below_sigma = 0.80`, so the tile prompt covers exactly the tiled steps, with room on both sides. Only one of the two prompts is active on any step, so the model never receives both. If you change the step count or `tile_below_sigma`, move the switch to match.
+
+The two-stage workflows already do this: stage 2 has its own subject-free prompt, so they need no switch.
+
 ## Node settings
 
 Inputs for `H3 Tiled Detail Steps` (`H3TiledDetailSteps`):
@@ -77,6 +90,8 @@ Inputs for `H3 Tiled Detail Steps` (`H3TiledDetailSteps`):
 | `tile_size` | `INT` | `4096` | `1024` to `8192` (`32`) | Tile edge in pixels. `4096` is the model's 16 MP sweet spot. |
 | `min_overlap` | `INT` | `1024` | `64` to `4096` (`32`) | Minimum overlap between neighbouring tiles in pixels. Tiles are spread evenly, so actual overlap is at least this value. Capped at half of `tile_size` (for example, a 4096 px tile uses at most 2048 px here). |
 | `active_above_mp` | `FLOAT` (optional) | `24.0` | `0.0` to `1000.0` (`0.5`) | Canvases at or below this many megapixels run normally with no tiling. The model's own range ends at about 20 MP, so the node can remain in the workflow at every size. |
+| `tile_positions` | combo (optional) | `tile` | `tile`, `full canvas` | `tile` (the original behaviour) positions each tile for the model as a picture of its own. `full canvas` gives each tile the positions it has in the whole picture. The model spreads its positions over the whole picture, so with `full canvas` a tile's tokens sit closer together than the model's usual spacing (about 1.5x at 36 MP, 3.5x at 200 MP, 5x at 400 MP), the same spacing the full-canvas steps already use. Experimental: compare both on your own images. |
+| `reference_images` | combo (optional) | `whole` | `whole`, `crop to tile` | For edits with reference images (`MiniMaxH3ImageConditioning` with `images`). `whole` (the original behaviour) gives every tile every reference image whole. `crop to tile` gives each tile only the matching part of each reference latent (the reference picture as the model sees it in pixels) whose aspect ratio matches the canvas within 2 %; other references stay whole. The text encoder has already seen each picture whole, and that part cannot be cropped per tile. Experimental. |
 
 ## Tested results
 
