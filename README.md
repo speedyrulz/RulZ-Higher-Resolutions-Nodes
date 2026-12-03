@@ -98,6 +98,9 @@ On a 16 GB card, use a two-stage workflow for 200 MP and above. The largest one-
 - **Console logging:** The node logs one line per tiled step, for example:
   `H3 tiled step at sigma 0.750: 5 x 5 tiles of 4096 x 4096 px`
   Use this log line to confirm tiling is active.
+  After each tile it logs one more line with the time that tile took and an estimate of the time left in the step, for example:
+  `H3 tile 7/25 at sigma 0.534: 9.1 s, about 2 min 46 s left in this step`
+  ComfyUI's progress bar also moves after every tile, not only after every step.
 
 ## Tests
 

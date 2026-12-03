@@ -199,3 +199,123 @@ def test_minimax_payload(h3):
         assert c["minimax_payload"]["layout"] is None
         assert c["minimax_payload"]["seed"] == 1
     assert payload["layout"] is layout and payload["seed"] == 1
+
+
+SCHEDULE = [1.0, 0.968, 0.888, 0.750, 0.534, 0.233, 0.0]
+
+
+class FakeBar:
+    instances = []
+
+    def __init__(self, total, node_id=None):
+        self.total = total
+        self.updates = []
+        self.fail_at = FakeBar.fail_at
+        FakeBar.instances.append(self)
+
+    def update_absolute(self, value, total=None, preview=None):
+        if self.fail_at is not None and len(self.updates) + 1 >= self.fail_at:
+            raise RuntimeError("interrupted")
+        self.updates.append((value, total if total is not None else self.total, preview))
+
+
+FakeBar.fail_at = None
+
+
+@pytest.fixture
+def fake_comfy(monkeypatch):
+    import types
+    FakeBar.instances = []
+    FakeBar.fail_at = None
+    comfy = types.ModuleType("comfy")
+    utils = types.ModuleType("comfy.utils")
+    utils.ProgressBar = FakeBar
+    comfy.utils = utils
+    monkeypatch.setitem(sys.modules, "comfy", comfy)
+    monkeypatch.setitem(sys.modules, "comfy.utils", utils)
+    return FakeBar
+
+
+def sched_c():
+    return {"transformer_options": {"sample_sigmas": torch.tensor(SCHEDULE)}}
+
+
+def n_tiles_for(h3, h=14, w=21):
+    return len(h3.tile_starts(h, 4, 2)[0]) * len(h3.tile_starts(w, 4, 2)[0])
+
+
+def test_progress_per_tile(h3, fake_comfy):
+    x = torch.randn(1, 3, 1, 14, 21)
+    n = n_tiles_for(h3)
+    call(make_wrapper(h3), Recorder(), x, sigma=0.534, c=sched_c())
+    assert len(fake_comfy.instances) == 1
+    updates = fake_comfy.instances[0].updates
+    assert len(updates) == n
+    fractions = [v / t for v, t, _ in updates]
+    assert fractions == sorted(fractions) and len(set(fractions)) == n
+    assert fractions[0] > 4 / 6
+    assert fractions[-1] == pytest.approx(5 / 6)
+    # sigma 0.534 is step 4 of 6, so tile i reports exactly 4 * n + i out of 6 * n
+    assert [(v, t) for v, t, _ in updates] == [(4 * n + i, 6 * n) for i in range(1, n + 1)]
+    assert all(p is None for _, _, p in updates)
+
+
+def test_progress_repeat_runs_and_cancel(h3, fake_comfy):
+    x = torch.randn(1, 3, 1, 14, 21)
+    n = n_tiles_for(h3)
+    wrapper = make_wrapper(h3)
+    for _ in range(2):
+        call(wrapper, Recorder(), x, sigma=0.233, c=sched_c())
+    first, second = (b.updates for b in fake_comfy.instances)
+    assert first == second
+    assert len(second) == n
+    assert second[0][0] == 5 * n + 1 and second[-1][0] == 6 * n
+    # Cancel: the exception from update_absolute stops the tile loop
+    fake_comfy.fail_at = 2
+    model = Recorder()
+    with pytest.raises(RuntimeError, match="interrupted"):
+        call(wrapper, model, x, sigma=0.233, c=sched_c())
+    assert len(model.calls) == 2
+
+
+@pytest.mark.parametrize("case", ["no_sigmas", "no_comfy"])
+def test_progress_unavailable(h3, monkeypatch, case):
+    x = torch.randn(1, 3, 1, 14, 21)
+    c = {} if case == "no_sigmas" else sched_c()
+    if case == "no_comfy":
+        monkeypatch.setitem(sys.modules, "comfy", None)
+        monkeypatch.setitem(sys.modules, "comfy.utils", None)
+    model = Recorder()
+    out = call(make_wrapper(h3), model, x, sigma=0.534, c=c)
+    assert len(model.calls) == n_tiles_for(h3)
+    assert torch.allclose(out, x * 2.0, atol=1e-5)
+
+
+def test_no_progress_when_untiled(h3, fake_comfy):
+    x = torch.randn(1, 3, 1, 14, 21)
+    model = Recorder()
+    call(make_wrapper(h3), model, x, sigma=0.9, c=sched_c())
+    assert len(model.calls) == 1
+    assert fake_comfy.instances == []
+
+
+def test_tile_log_lines(h3, caplog):
+    x = torch.randn(1, 3, 1, 14, 21)
+    n = n_tiles_for(h3)
+    with caplog.at_level("INFO"):
+        call(make_wrapper(h3), Recorder(), x, sigma=0.534)
+    messages = [r.getMessage() for r in caplog.records]
+    assert sum(m.startswith("H3 tiled step at sigma 0.534:") for m in messages) == 1
+    tile_lines = [m for m in messages if m.startswith("H3 tile ")]
+    assert len(tile_lines) == n
+    assert tile_lines[0].startswith("H3 tile 1/%d at sigma 0.534: " % n)
+    assert " left in this step" in tile_lines[0]
+    assert tile_lines[-1].startswith("H3 tile %d/%d at sigma 0.534: " % (n, n))
+    assert "left" not in tile_lines[-1]
+
+
+def test_format_duration(h3):
+    assert h3.format_duration(0) == "0 s"
+    assert h3.format_duration(59.4) == "59 s"
+    assert h3.format_duration(166) == "2 min 46 s"
+    assert h3.format_duration(120) == "2 min 0 s"
