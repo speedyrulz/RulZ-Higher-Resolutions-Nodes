@@ -7,6 +7,7 @@ it as a package and every test errors at setup.)
 Set H3_TEST_DIR to load the node from another folder (used to run the tests against old code).
 """
 import importlib.util
+import json
 import os
 import sys
 
@@ -166,6 +167,25 @@ def test_conditioning_crop(h3):
             assert torch.equal(c["concat"], spatial[..., y:y + th, xx:xx + tw])
             assert c["text"] is text
             i += 1
+
+
+WORKFLOWS = sorted(f for f in os.listdir(os.path.join(REPO, "example_workflows")) if f.endswith(".json"))
+
+
+@pytest.mark.parametrize("name", WORKFLOWS)
+def test_example_workflow(name):
+    with open(os.path.join(REPO, "example_workflows", name), encoding="utf-8") as f:
+        wf = json.load(f)
+    nodes = list(wf["nodes"])
+    for sg in (wf.get("definitions") or {}).get("subgraphs", []):
+        nodes += sg.get("nodes", [])
+    h3_nodes = [n for n in nodes if n["type"] == "H3TiledDetailSteps"]
+    assert h3_nodes
+    assert all("widgets_values_named" in n for n in h3_nodes)
+    # the frontend saves each node's settings twice; the two copies must agree
+    for n in nodes:
+        if "widgets_values_named" in n:
+            assert list(n["widgets_values_named"].values()) == n["widgets_values"], (name, n["id"])
 
 
 def test_minimax_payload(h3):

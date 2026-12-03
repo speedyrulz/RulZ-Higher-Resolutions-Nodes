@@ -1,1 +1,110 @@
-Natively Generate images up to 200 megapixels with Minimax H3 Image with this one simple trick...
+# MiniMax H3 Image Tiled Detail Steps
+
+ComfyUI model patch node (`H3 Tiled Detail Steps`) for generating very large images natively with MiniMax H3 Image.
+
+The node and original workflows are by q5sys ([q5sys/minimax-h3-image-100mpx-and-beyond](https://github.com/q5sys/minimax-h3-image-100mpx-and-beyond)). This repository is a fork with fixes, tests, documentation, and an additional example workflow.
+
+## How it works
+
+This pack provides one node, **H3 Tiled Detail Steps** (class `H3TiledDetailSteps`, category `model/patch/minimax`). Place it between the diffusion model loader and the guider/scheduler, as shown in the example workflows.
+
+MiniMax H3 Image uses a six-step schedule (sigmas `1.0`, `0.968`, `0.888`, `0.750`, `0.534`, `0.233`, `0`). The node splits that schedule at `tile_below_sigma`:
+
+- Steps starting above `tile_below_sigma` run on the full canvas, which sets global composition.
+- Steps starting at or below `tile_below_sigma` run on overlapping tiles (default `4096` px, the model's 16 MP sweet spot). Each tile is evaluated with its own position layout, as if it were an independent 16 MP image. After each step, tile predictions are blended back into one shared latent using linear ramps across the overlaps.
+- Canvases at or below `active_above_mp` megapixels pass through unchanged, so the node can stay in a workflow at any resolution.
+
+## Install
+
+1. Clone this repository into `ComfyUI/custom_nodes/` and restart ComfyUI:
+
+   ```bash
+   git clone https://github.com/speedyrulz/minimax-h3-image-100mpx-and-beyond
+   ```
+
+   Copying `h3_tiled_detail_steps.py` alone into `ComfyUI/custom_nodes/` also works.
+
+2. Use a ComfyUI version with built-in MiniMax H3 Image support (including `MiniMaxH3ImageConditioning`). Tested on ComfyUI 0.46.0.
+
+3. For the example workflows, install **ComfyUI-Custom-Scripts** (by pythongosssss). They use its Math Expression node (`MathExpression|pysssss`) inside the `Resolution Fix` subgraph. Every other node in the example workflows is built into ComfyUI.
+
+## Models
+
+The example workflows expect the following files under `ComfyUI/models/`:
+
+| Role | File | Folder |
+| --- | --- | --- |
+| Text encoder | `qwen3vl_32b_minimax_h3_int8_convrot.safetensors` | `text_encoders` |
+| Diffusion model | `minimax_h3_image_pruned_int8_convrot.safetensors` | `diffusion_models` |
+| VAE | `minimax_h3_image_vae_fp16.safetensors` | `vae` |
+
+The workflows reference the int8 text encoder. The nvfp4 build (`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`) also works and was used for the tested results below; select whichever file you have in the `CLIPLoader` node. nvfp4 runs natively on RTX 50-series GPUs.
+
+## Example workflows
+
+The workflows live in `example_workflows/`. ComfyUI lists a node pack's `example_workflows` in its template browser, or you can drag a `.json` file directly onto the canvas.
+
+| File | What it does | Final size | Notes |
+| --- | --- | --- | --- |
+| `200mpx_clean.json` | One pass: the whole image at the target size | 200 MP (14144 x 14144) | First three steps run on the full 200 MP canvas; failed on a 16 GB card (see Tested results). |
+| `400mpx_clean.json` | Two stages: 100 MP base, enlarged 2x, then last three steps on tiles | about 400 MP | 100 MP base not tested on 16 GB. |
+| `200mpx_two_stage_16gb.json` | Same two-stage graph with a 50 MP base | about 200 MP (14144 x 14144) | Tested on a 16 GB card. |
+
+### Sizing and two-stage rendering
+
+In all three workflows, target dimensions are controlled by the **Resolution Fix** node (aspect ratio and megapixels). In the two-stage workflows, that megapixel value is the **base** size, not the final size:
+
+`final megapixels = base megapixels x scale x scale`
+
+where `scale` is set in the **Enlarge** node (`ImageScaleBy`, set to `2.0` in both two-stage workflows).
+
+In stage 2, the base image is enlarged with `lanczos`, VAE-encoded, given 75% noise, and denoised over the last three steps (sigma `0.750`, `0.534`, `0.233`; `BasicScheduler` set to `3` steps, denoise `0.5`). Because stage 2 starts below sigma `0.80`, every stage-2 step runs on tiles, so the full-size canvas never passes through the diffusion model in one piece. That allows two-stage runs to reach sizes that fail in a single pass on the same GPU.
+
+Stage 2 uses its own prompt, which is sent to every tile. A prompt that names a subject causes tiles to draw that subject in empty areas. Keep the stage-2 prompt free of people, objects, and places. The shipped stage-2 prompt is:
+
+> A section of a very high resolution professional photograph. Natural fine detail and texture, sharp focus, realistic lighting.
+
+Leave **H3 Tiled Detail Steps** at `tile_below_sigma = 0.80` in these workflows.
+
+## Node settings
+
+Inputs for `H3 Tiled Detail Steps` (`H3TiledDetailSteps`):
+
+| Input | Type | Default | Range / Step | Description |
+| --- | --- | --- | --- | --- |
+| `model` | `MODEL` | required | — | Diffusion model to patch. |
+| `tile_below_sigma` | `FLOAT` | `0.60` | `0.0` to `1.0` (`0.01`) | Steps starting at or below this sigma run tile by tile. On the six-step H3 Image schedule: `0.30` = last step, `0.60` = last two, `0.80` = last three. `0` disables tiling. Example workflows use `0.80`. |
+| `tile_size` | `INT` | `4096` | `1024` to `8192` (`32`) | Tile edge in pixels. `4096` is the model's 16 MP sweet spot. |
+| `min_overlap` | `INT` | `1024` | `64` to `4096` (`32`) | Minimum overlap between neighbouring tiles in pixels. Tiles are spread evenly, so actual overlap is at least this value. Capped at half of `tile_size` (for example, a 4096 px tile uses at most 2048 px here). |
+| `active_above_mp` | `FLOAT` (optional) | `24.0` | `0.0` to `1000.0` (`0.5`) | Canvases at or below this many megapixels run normally with no tiling. The model's own range ends at about 20 MP, so the node can remain in the workflow at every size. |
+
+## Tested results
+
+Measured on 2026-12-02 on a single RTX 5060 Ti 16 GB, ComfyUI 0.46.0 with dynamic VRAM, using the nvfp4 text encoder (`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`). Times are cold runs including model loading.
+
+| Run | Result | Time | Tiles |
+| --- | --- | --- | --- |
+| 36 MP one pass (6016 x 6016) | Passed, no visible seams | 278 s | 2 x 2 tiles of 4096 px on the last 3 steps |
+| 200 MP one pass (`200mpx_clean.json`) | Failed on the first step: CUDA error while preparing attention for the full 200 MP canvas (195,364 tokens) | stopped after 9 s | none reached |
+| 200 MP two-stage (50 MP base x 2) | Passed, no visible seams; peak 15.0 GB VRAM | 1145 s (about 19 min) | stage 1: 2 x 2; stage 2: 5 x 5 tiles of 4096 px on each of 3 steps |
+
+On a 16 GB card, use a two-stage workflow for 200 MP and above. The largest one-pass size that succeeds on 16 GB was not measured (36 MP works; 200 MP does not). The sample images in the repository root (`800mpx-*.jpg`) are by the original author on unknown hardware.
+
+## Known behaviour
+
+- **Pillow DecompressionBombError warning:** After saving an image larger than about 179 MP, ComfyUI logs `Failed to enrich output entry with media metadata ... DecompressionBombError`. This happens when ComfyUI inspects the saved file's dimensions with Pillow. The image file is saved normally, though ComfyUI may omit its dimensions or preview in the history panel.
+- **File size and save time:** A 200 MP PNG is about 225 MB and takes a noticeable amount of time to write to disk.
+- **Model wrapper ordering:** Nodes that install a model wrapper before `H3 Tiled Detail Steps` continue to work; this node runs its tiling inside theirs. A node placed after `H3 Tiled Detail Steps` that replaces `model_function_wrapper` without chaining it disables tiling.
+- **Console logging:** The node logs one line per tiled step, for example:
+  `H3 tiled step at sigma 0.750: 5 x 5 tiles of 4096 x 4096 px`
+  Use this log line to confirm tiling is active.
+
+## Tests
+
+The test suite runs on CPU only and does not require ComfyUI or a GPU (only `torch` and `pytest`). From the repository root:
+
+```bash
+python -m pytest -q --rootdir=tests tests
+```
+
+`--rootdir=tests` is required because the repository root contains an `__init__.py` for ComfyUI. GitHub Actions runs this suite on every push and pull request.
