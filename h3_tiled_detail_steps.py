@@ -1,4 +1,4 @@
-"""H3 Tiled Detail Steps: a ComfyUI model patch for MiniMax H3 Image at very large sizes.
+"""H3 Tiled Detail Steps: a ComfyUI model patch for MiniMax H3 Image and p-h3-image at very large sizes.
 
 Sampling steps whose sigma is at or below `tile_below_sigma` are evaluated on overlapping
 tiles of the latent instead of on the whole canvas. Each tile goes through the model as an
@@ -7,6 +7,11 @@ are blended back into ONE latent before the sampler takes its step, so every ste
 updates a single shared canvas and tiles cannot drift apart.
 
 Steps above the threshold run on the full canvas as usual; that is where layout is decided.
+
+p-h3-image (the audio+video H3 model) is tiled too. Its sampler packs video and audio into one tensor; each tile
+gets its video crop and the whole audio, the video predictions are blended, and the audio predictions are averaged
+over the tiles. Only one-frame renders without keyframe latents are tiled; anything else runs untiled with a warning.
+tile_positions 'full canvas' and reference_images 'crop to tile' are not available for p-h3-image yet.
 
 Install: clone this repo into ComfyUI/custom_nodes/ (or copy this one file there) and restart ComfyUI.
 Use:     Load Diffusion Model -> H3 Tiled Detail Steps -> (guider and scheduler as before).
@@ -63,6 +68,49 @@ def start_step_progress(c, sigma, n_tiles):
     # a schedule that repeats a sigma value maps both steps to the first one (bar may step back once)
     step_index = int((flat[:-1] - sigma).abs().argmin())
     return comfy.utils.ProgressBar(total_steps * n_tiles), step_index, total_steps
+
+
+def unpack_streams(packed, shapes):
+    """Split a packed [B, 1, N] latent into its streams (same math as comfy.utils.unpack_latents).
+
+    The batch is the tensor's own, not the one in `shapes`.
+    """
+    streams = []
+    for shape in shapes:
+        cut = math.prod(shape[1:])
+        part = packed[:, :, :cut]
+        packed = packed[:, :, cut:]
+        streams.append(part.reshape([part.shape[0]] + list(shape)[1:]))
+    return streams
+
+
+def pack_streams(streams):
+    """Pack streams into one [B, 1, N] latent (same math as comfy.utils.pack_latents, without the shapes)."""
+    return torch.cat([s.reshape(s.shape[0], 1, -1) for s in streams], dim=-1)
+
+
+def packed_skip_reason(x, shapes, payload):
+    """Why a packed audio+video latent cannot be tiled, or None when it can."""
+    try:
+        video = shapes[0]
+        if len(video) != 5:
+            return "the first stream is not a 5-D video latent"
+        if int(video[2]) != 1:
+            return "the latent has %d frames (only one-frame renders are tiled)" % int(video[2])
+        if any(len(s) != 4 for s in shapes[1:]):
+            return "the streams after the video are not 4-D audio latents"
+        counts = [math.prod(s[1:]) for s in shapes]
+    except (TypeError, ValueError):
+        return "latent_shapes is not a list of shapes"
+    if x.shape[1] != 1:
+        return "the packed latent has %d rows, not 1" % x.shape[1]
+    if sum(counts) != x.shape[-1]:
+        return "latent_shapes (%d values) do not add up to the packed latent (%d values)" % (sum(counts), x.shape[-1])
+    keyframes = payload.get("keyframes") if isinstance(payload, dict) else None
+    for kf in keyframes or []:
+        if isinstance(kf, dict) and (kf.get("latent") is not None or kf.get("audio_latent") is not None):
+            return "the render has a keyframe with a latent (image-to-video)"
+    return None
 
 
 def tile_starts(length, tile, min_overlap):
@@ -267,7 +315,7 @@ class H3TiledDetailSteps:
             "required": {
                 "model": ("MODEL",),
                 "tile_below_sigma": ("FLOAT", {"default": 0.60, "min": 0.0, "max": 1.0, "step": 0.01,
-                                               "tooltip": "Steps starting at or below this sigma run tile by tile. 0.30 = last step, 0.60 = last two, 0.80 = last three (six-step H3 Image schedule). 0 disables tiling."}),
+                                               "tooltip": "Steps starting at or below this sigma run tile by tile. 0.30 = last step, 0.60 = last two, 0.80 = last three (six-step H3 Image schedule; other schedules, such as p-h3-image's, put their steps elsewhere). 0 disables tiling."}),
                 "tile_size": ("INT", {"default": 4096, "min": 1024, "max": 8192, "step": 32,
                                       "tooltip": "Tile edge in pixels. 4096 is the model's 16 MP sweet spot."}),
                 "min_overlap": ("INT", {"default": 1024, "min": 64, "max": 4096, "step": 32,
@@ -286,7 +334,7 @@ class H3TiledDetailSteps:
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "patch"
     CATEGORY = "model/patch/minimax"
-    DESCRIPTION = "Runs the late, low-noise sampling steps of MiniMax H3 Image on overlapping tiles and blends them back into one latent each step."
+    DESCRIPTION = "Runs the late, low-noise sampling steps of MiniMax H3 Image and p-h3-image on overlapping tiles and blends them back into one latent each step."
 
     def patch(self, model, tile_below_sigma, tile_size, min_overlap, active_above_mp=24.0,
               tile_positions="tile", reference_images="whole"):
@@ -302,7 +350,24 @@ class H3TiledDetailSteps:
         def wrapper(apply_model, args):
             def tiled_apply(x, t, **c):
                 sigma = float(t.flatten()[0])
-                full_h, full_w = x.shape[-2], x.shape[-1]
+                shapes = c.get("latent_shapes")
+                packed = None  # original stream shapes when x is a packed audio+video latent
+                if x.ndim == 3 and isinstance(shapes, (list, tuple)) and len(shapes) >= 2:
+                    if sigma > threshold:
+                        return apply_model(x, t, **c)
+                    reason = packed_skip_reason(x, shapes, c.get("minimax_payload"))
+                    if reason is not None:
+                        logging.warning("H3 tiled detail: not tiling this step: %s", reason)
+                        return apply_model(x, t, **c)
+                    packed = shapes
+                    full_h, full_w = int(shapes[0][-2]), int(shapes[0][-1])
+                elif x.ndim in (4, 5):
+                    full_h, full_w = x.shape[-2], x.shape[-1]
+                else:
+                    if sigma <= threshold:
+                        logging.warning("H3 tiled detail: not tiling this step: the input is a %d-D tensor, "
+                                        "neither a picture latent nor a valid packed latent", x.ndim)
+                    return apply_model(x, t, **c)
                 if sigma > threshold or full_h * full_w <= min_cells or (full_h <= tile and full_w <= tile):
                     return apply_model(x, t, **c)
 
@@ -319,6 +384,9 @@ class H3TiledDetailSteps:
                         seen.add(key)
                         (logging.warning if key in ("import", "text", "cond") else logging.info)(message, *args)
 
+                if packed is not None and (full_positions or crop_refs):
+                    note("packed", "H3 tiled detail: tile_positions 'full canvas' and reference_images 'crop to tile' "
+                                   "are not available for the audio+video model (p-h3-image) yet; using the defaults")
                 options = x.ndim == 5 and (full_positions or crop_refs)
                 frames = int(x.shape[2]) if x.ndim == 5 else 1
                 n_tiles = len(xs) * len(ys)
@@ -329,22 +397,46 @@ class H3TiledDetailSteps:
                 out = None
                 total = None
                 wy = wx = None
+                if packed is not None:
+                    streams = unpack_streams(x, packed)
+                    others = None  # running sum of every stream after the video
                 for iy, y0 in enumerate(ys):
                     for ix, x0 in enumerate(xs):
                         y1, x1 = y0 + th, x0 + tw
-                        if options:
-                            tile_c = tile_conds(c, full_h, full_w, y0, y1, x0, x1, frames, full_positions, crop_refs, note)
-                        else:
+                        if packed is not None:
                             tile_c = tile_conds(c, full_h, full_w, y0, y1, x0, x1)
-                        pred = apply_model(x[..., y0:y1, x0:x1], t, **tile_c)
-                        if out is None:
-                            out = torch.zeros(tuple(x.shape), device=pred.device, dtype=pred.dtype)
-                            total = torch.zeros((full_h, full_w), device=pred.device, dtype=pred.dtype)
-                            wy = axis_weights(ys, th, pred.device, pred.dtype)
-                            wx = axis_weights(xs, tw, pred.device, pred.dtype)
-                        weight = wy[iy][:, None] * wx[ix][None, :]
-                        out[..., y0:y1, x0:x1] += pred * weight
-                        total[y0:y1, x0:x1] += weight
+                            tile_shapes = [torch.Size(list(packed[0][:3]) + [th, tw])] + [torch.Size(s) for s in packed[1:]]
+                            tile_c["latent_shapes"] = tile_shapes
+                            tile_x = pack_streams([streams[0][..., y0:y1, x0:x1]] + streams[1:])
+                            pred = apply_model(tile_x, t, **tile_c)
+                            del tile_x
+                            parts = unpack_streams(pred, tile_shapes)
+                            if out is None:
+                                out = torch.zeros(tuple(streams[0].shape), device=pred.device, dtype=pred.dtype)
+                                total = torch.zeros((full_h, full_w), device=pred.device, dtype=pred.dtype)
+                                wy = axis_weights(ys, th, pred.device, pred.dtype)
+                                wx = axis_weights(xs, tw, pred.device, pred.dtype)
+                                others = [torch.zeros_like(p) for p in parts[1:]]
+                            weight = wy[iy][:, None] * wx[ix][None, :]
+                            out[..., y0:y1, x0:x1] += parts[0] * weight
+                            total[y0:y1, x0:x1] += weight
+                            for acc, p in zip(others, parts[1:]):
+                                acc += p
+                            del parts
+                        else:
+                            if options:
+                                tile_c = tile_conds(c, full_h, full_w, y0, y1, x0, x1, frames, full_positions, crop_refs, note)
+                            else:
+                                tile_c = tile_conds(c, full_h, full_w, y0, y1, x0, x1)
+                            pred = apply_model(x[..., y0:y1, x0:x1], t, **tile_c)
+                            if out is None:
+                                out = torch.zeros(tuple(x.shape), device=pred.device, dtype=pred.dtype)
+                                total = torch.zeros((full_h, full_w), device=pred.device, dtype=pred.dtype)
+                                wy = axis_weights(ys, th, pred.device, pred.dtype)
+                                wx = axis_weights(xs, tw, pred.device, pred.dtype)
+                            weight = wy[iy][:, None] * wx[ix][None, :]
+                            out[..., y0:y1, x0:x1] += pred * weight
+                            total[y0:y1, x0:x1] += weight
                         if pred.is_cuda:
                             # wait for this tile's GPU work, so its time and the bar are not ahead of it
                             torch.cuda.synchronize(pred.device)
@@ -360,6 +452,11 @@ class H3TiledDetailSteps:
                         if progress is not None:
                             # may raise ComfyUI's interrupt exception (Cancel); let it propagate
                             progress[0].update_absolute(progress[1] * n_tiles + done, progress[2] * n_tiles)
+                if packed is not None:
+                    # video: the blend; audio and any other stream: plain mean over the tiles
+                    # in place, so packing makes the only extra full-size copy
+                    out.div_(total)
+                    return pack_streams([out] + [acc.div_(n_tiles) for acc in others])
                 return out / total
 
             # the earlier wrapper stays outermost: it sees the full canvas as it would without this node
