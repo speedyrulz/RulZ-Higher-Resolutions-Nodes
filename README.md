@@ -49,7 +49,7 @@ The workflows live in `example_workflows/`. ComfyUI lists a node pack's `example
 | `200mpx_clean.json` | One pass: the whole image at the target size | 200 MP (14144 x 14144) | First three steps run on the full 200 MP canvas; failed on a 16 GB card (see Tested results). |
 | `400mpx_clean.json` | Two stages: 100 MP base, enlarged 2x, then last three steps on tiles | about 400 MP (19968 x 19968) | Tested on a 16 GB card (about 40 min). |
 | `200mpx_two_stage_16gb.json` | Same two-stage graph with a 50 MP base | about 200 MP (14144 x 14144) | Tested on a 16 GB card. |
-| `100mpx_one_pass_tile_prompt.json` | One pass at 100 MP, with a separate subject-free prompt for the tiled steps | 100 MP (9984 x 9984) | Not yet tested. |
+| `100mpx_one_pass_tile_prompt.json` | One pass at 100 MP, with a separate subject-free prompt for the tiled steps | 100 MP (9984 x 9984) | The same prompt switch was tested at 36 MP (see Tested results); this 100 MP file has not been run yet. |
 
 ### Sizing and two-stage rendering
 
@@ -90,8 +90,8 @@ Inputs for `H3 Tiled Detail Steps` (`H3TiledDetailSteps`):
 | `tile_size` | `INT` | `4096` | `1024` to `8192` (`32`) | Tile edge in pixels. `4096` is the model's 16 MP sweet spot. |
 | `min_overlap` | `INT` | `1024` | `64` to `4096` (`32`) | Minimum overlap between neighbouring tiles in pixels. Tiles are spread evenly, so actual overlap is at least this value. Capped at half of `tile_size` (for example, a 4096 px tile uses at most 2048 px here). |
 | `active_above_mp` | `FLOAT` (optional) | `24.0` | `0.0` to `1000.0` (`0.5`) | Canvases at or below this many megapixels run normally with no tiling. The model's own range ends at about 20 MP, so the node can remain in the workflow at every size. |
-| `tile_positions` | combo (optional) | `tile` | `tile`, `full canvas` | `tile` (the original behaviour) positions each tile for the model as a picture of its own. `full canvas` gives each tile the positions it has in the whole picture. The model spreads its positions over the whole picture, so with `full canvas` a tile's tokens sit closer together than the model's usual spacing (about 1.5x at 36 MP, 3.5x at 200 MP, 5x at 400 MP), the same spacing the full-canvas steps already use. Experimental: compare both on your own images. |
-| `reference_images` | combo (optional) | `whole` | `whole`, `crop to tile` | For edits with reference images (`MiniMaxH3ImageConditioning` with `images`). `whole` (the original behaviour) gives every tile every reference image whole. `crop to tile` gives each tile only the matching part of each reference latent (the reference picture as the model sees it in pixels) whose aspect ratio matches the canvas within 2 %; other references stay whole. The text encoder has already seen each picture whole, and that part cannot be cropped per tile. Experimental. |
+| `tile_positions` | combo (optional) | `tile` | `tile`, `full canvas` | `tile` (the original behaviour) positions each tile for the model as a picture of its own. `full canvas` gives each tile the positions it has in the whole picture. The model spreads its positions over the whole picture, so with `full canvas` a tile's tokens sit closer together than the model's usual spacing (about 1.5x at 36 MP, 3.5x at 200 MP, 5x at 400 MP), the same spacing the full-canvas steps already use. Tested: slightly softer at 36 MP and clearly worse at 200 MP (see Option comparisons), so leave it at `tile`. |
+| `reference_images` | combo (optional) | `whole` | `whole`, `crop to tile` | For edits with reference images (`MiniMaxH3ImageConditioning` with `images`). `whole` (the original behaviour) gives every tile every reference image whole. `crop to tile` gives each tile only the matching part of each reference latent (the reference picture as the model sees it in pixels) whose aspect ratio matches the canvas within 2 %; other references stay whole. The text encoder has already seen each picture whole, and that part cannot be cropped per tile. Tested at 36 MP: almost no difference from `whole` (see Option comparisons). |
 
 ## Tested results
 
@@ -105,6 +105,21 @@ Measured on 2026-12-02 and 2026-12-03 on a single RTX 5060 Ti 16 GB, ComfyUI 0.4
 | 400 MP two-stage (`400mpx_clean.json`, 100 MP base x 2, 19968 x 19968) | Passed, no visible seams; peak 15.1 GB VRAM; PNG about 380 MB | 2371 s (about 40 min): stage 1 about 11 min (the three full-canvas steps at 100 MP took 6 min 35 s, including model start-up), stage 2 22 min, the rest is loading, enlarging, VAE and saving | stage 1: 3 x 3; stage 2: 7 x 7 tiles of 4096 px on each of 3 steps; about 9 s per tile |
 
 On a 16 GB card, use a two-stage workflow for 200 MP and above. The full-canvas steps work at 100 MP (stage 1 of the 400 MP run is a one-pass 100 MP render) and fail at 200 MP; sizes in between were not measured. The sample images in the repository root (`800mpx-*.jpg`) are by the original author on unknown hardware.
+
+### Option comparisons
+
+Measured on 2026-12-03 with the same setup. Each run used the same prompt and seed as its baseline and changed one thing. The 36 MP runs are one pass at 6016 x 6016 (2 x 2 tiles); the 200 MP run is the two-stage workflow with a 50 MP base. "Difference" is the average per-pixel difference from the baseline on a 0 to 255 scale.
+
+| Change | Result | Difference | Time |
+| --- | --- | --- | --- |
+| None (36 MP baseline, current code) | Pixel-identical to the 36 MP image from 2026-12-02, so the new options change nothing while left at their defaults | 0 | 233 s, including model loading |
+| `tile_positions = full canvas`, 36 MP | Slightly softer: fabric weave and stitching less crisp, small details such as an earring dropped; about 2 % less fine detail | 2.4 | 205 s |
+| `tile_positions = full canvas`, 200 MP two-stage | The 50 MP base is almost unchanged (difference 4.0), but the 200 MP result is clearly worse: hair turns into a fuzzy texture without separate strands, fabric gets a noisy grain, skin loses pores and freckles, and background trees blur into dark smudges | 9.5 | 1277 s |
+| Tile prompt on the tiled steps (`ConditioningSetTimestepRange` switch at `0.417`), 36 MP | Almost identical, with no loss of detail. A 2 x 2 tile portrait does not show the extra-subject problem the tile prompt is meant to prevent, so this only shows it does no harm | 2.7 | 209 s |
+| Edit with a reference image (`reference_images = whole`), 36 MP | The edit works (the shirt changed, everything else stayed in place), but the tank top and skin get a blotchy texture and fine detail drops by about a quarter. Not yet known whether tiling or editing at 36 MP causes this | 14.4 from the baseline | 289 s |
+| `reference_images = crop to tile`, same edit | Almost identical to `whole`; the blotchy texture remains | 2.35 from the `whole` edit | 250 s |
+
+The first attempt at the 200 MP `full canvas` run stopped the ComfyUI server in stage 1 with `cuBLAS handle creation error`, while a second ComfyUI server was busy on the other GPU. The rerun with the other server idle passed with the same settings; the cause of the first failure is not known.
 
 ## Known behaviour
 
