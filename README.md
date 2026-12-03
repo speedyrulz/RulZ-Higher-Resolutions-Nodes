@@ -104,7 +104,14 @@ The node also works with p-h3-image (`p-h3-image_*.safetensors`, conditioned wit
 
 Before this version, the node failed on p-h3-image with an error like `shape '[1, 24, 1, 382, 256]' is invalid for input of size 256`.
 
-Checked on CPU only: the tests and a check through ComfyUI's own p-h3-image model code with a small stand-in network. Not yet run on a GPU.
+Tested on 2026-12-03 on the RTX 5060 Ti 16 GB at 36 MP (6016 x 6016), text-to-image, seed 77, `euler`, 8 `beta` steps, `MiniMaxH3SigmaShift` 1 / 1, `tile_below_sigma = 0.80` (the last five steps, sigma `0.671` to `0.058`, ran on 2 x 2 tiles of 4096 px):
+
+| Run | Result | Time |
+| --- | --- | --- |
+| Tiled | Passed, no visible seams; same picture as the untiled run (average difference 5.4 on a 0 to 255 scale) with the same amount of fine detail; about 9.4 s per tile | 313 s, including model loading |
+| Untiled (`tile_below_sigma = 0`) | Passed | 241 s |
+
+At 36 MP both images look smeary at 1:1 with and without tiling, so that comes from running p-h3-image far above its native size of about 2912 x 2912 (8.5 MP), not from the tiles.
 
 ## Tested results
 
