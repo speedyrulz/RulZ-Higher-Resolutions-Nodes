@@ -50,10 +50,11 @@ The workflows live in `example_workflows/`. ComfyUI lists a node pack's `example
 | `400mpx_clean.json` | Two stages: 100 MP base, enlarged 2x, then last three steps on tiles | about 400 MP (19968 x 19968) | Tested on a 16 GB card (about 40 min). |
 | `200mpx_two_stage_16gb.json` | Same two-stage graph with a 50 MP base | about 200 MP (14144 x 14144) | Tested on a 16 GB card. |
 | `100mpx_one_pass_tile_prompt.json` | One pass at 100 MP, with a separate subject-free prompt for the tiled steps | 100 MP (9984 x 9984) | The same prompt switch was tested at 36 MP (see Tested results); this 100 MP file has not been run yet. |
+| `p_h3_image_400mpx_two_stage.json` | `400mpx_clean.json` for p-h3-image: same two stages, with the changes p-h3-image needs (see p-h3-image below) | about 400 MP | Not yet run as shipped. Stage 1 of the same graph passed at 100 MP; stage 2 is untested. |
 
 ### Sizing and two-stage rendering
 
-In all four workflows, target dimensions are controlled by the **Resolution Fix** node (aspect ratio and megapixels). In the two-stage workflows, that megapixel value is the **base** size, not the final size:
+In all five workflows, target dimensions are controlled by the **Resolution Fix** node (aspect ratio and megapixels). In the two-stage workflows, that megapixel value is the **base** size, not the final size:
 
 `final megapixels = base megapixels x scale x scale`
 
@@ -101,7 +102,9 @@ The node also works with p-h3-image (`p-h3-image_*.safetensors`, conditioned wit
 - **Not tiled:** multi-frame video and image-to-video renders with keyframe images run untiled, with a warning in the console.
 - **Options:** `tile_positions = full canvas` and `reference_images = crop to tile` have no effect on p-h3-image; the node logs a note and uses the defaults.
 - **Edits:** `PH3ImageConditioning` scales reference images to the canvas area at most, so large reference photos stay large, and every tile carries every reference whole. Tiling saves less memory on edits with big references than on text-to-image.
-- **Two-stage workflows:** p-h3-image needs an audio part next to the picture in every latent it samples. ComfyUI adds it only to an empty starting latent, so stage 2, which starts from **VAE Encode**, fails with `index 1 is out of bounds for dimension 0 with size 1`. Put **H3 Latent Add Audio (p-h3-image)** (`H3LatentAddAudio`, also in this pack) between **VAE Encode** and stage 2's sampler, with the model connected. It adds the empty audio part for p-h3-image and passes the latent through unchanged for H3 Image, so the same graph works with both models. A noise mask on the latent keeps working.
+- **Two-stage workflows:** `p_h3_image_400mpx_two_stage.json` is set up this way. Converting an H3 Image two-stage workflow needs two changes:
+  1. **Audio part for stage 2.** p-h3-image needs an audio part next to the picture in every latent it samples. ComfyUI adds it only to an empty starting latent, so stage 2, which starts from **VAE Encode**, fails with `index 1 is out of bounds for dimension 0 with size 1`. Put **H3 Latent Add Audio (p-h3-image)** (`H3LatentAddAudio`, also in this pack) between **VAE Encode** and stage 2's sampler, with the model connected. It adds the empty audio part for p-h3-image and passes the latent through unchanged for H3 Image, so the same graph works with both models. A noise mask on the latent keeps working.
+  2. **A second H3 Tiled Detail Steps for stage 2, at `tile_below_sigma = 1.00`.** p-h3-image's schedule is shifted higher than H3 Image's: with the `simple` scheduler, 3 steps and denoise `0.5`, stage 2's first step starts above `0.80`, so with one shared node at `0.80` that step runs on the whole enlarged canvas. At 400 MP this fails on a 16 GB card, seen as `CUDA error: device not ready`. Feed stage 2's guider, scheduler and H3 Latent Add Audio from a second node set to `1.00` (every step on tiles), and leave the first node at `0.80` for stage 1, whose early steps set the composition on the full canvas.
 
 Before this version, the node failed on p-h3-image with an error like `shape '[1, 24, 1, 382, 256]' is invalid for input of size 256`.
 
