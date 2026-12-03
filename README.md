@@ -47,7 +47,7 @@ The workflows live in `example_workflows/`. ComfyUI lists a node pack's `example
 | File | What it does | Final size | Notes |
 | --- | --- | --- | --- |
 | `200mpx_clean.json` | One pass: the whole image at the target size | 200 MP (14144 x 14144) | First three steps run on the full 200 MP canvas; failed on a 16 GB card (see Tested results). |
-| `400mpx_clean.json` | Two stages: 100 MP base, enlarged 2x, then last three steps on tiles | about 400 MP | 100 MP base not tested on 16 GB. |
+| `400mpx_clean.json` | Two stages: 100 MP base, enlarged 2x, then last three steps on tiles | about 400 MP (19968 x 19968) | Tested on a 16 GB card (about 40 min). |
 | `200mpx_two_stage_16gb.json` | Same two-stage graph with a 50 MP base | about 200 MP (14144 x 14144) | Tested on a 16 GB card. |
 
 ### Sizing and two-stage rendering
@@ -80,15 +80,16 @@ Inputs for `H3 Tiled Detail Steps` (`H3TiledDetailSteps`):
 
 ## Tested results
 
-Measured on 2026-12-02 on a single RTX 5060 Ti 16 GB, ComfyUI 0.46.0 with dynamic VRAM, using the nvfp4 text encoder (`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`). Times are cold runs including model loading.
+Measured on 2026-12-02 and 2026-12-03 on a single RTX 5060 Ti 16 GB, ComfyUI 0.46.0 with dynamic VRAM, using the nvfp4 text encoder (`qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`). Times are cold runs including model loading.
 
 | Run | Result | Time | Tiles |
 | --- | --- | --- | --- |
 | 36 MP one pass (6016 x 6016) | Passed, no visible seams | 278 s | 2 x 2 tiles of 4096 px on the last 3 steps |
 | 200 MP one pass (`200mpx_clean.json`) | Failed on the first step: CUDA error while preparing attention for the full 200 MP canvas (195,364 tokens) | stopped after 9 s | none reached |
 | 200 MP two-stage (50 MP base x 2) | Passed, no visible seams; peak 15.0 GB VRAM | 1145 s (about 19 min) | stage 1: 2 x 2; stage 2: 5 x 5 tiles of 4096 px on each of 3 steps |
+| 400 MP two-stage (`400mpx_clean.json`, 100 MP base x 2, 19968 x 19968) | Passed, no visible seams; peak 15.1 GB VRAM; PNG about 380 MB | 2371 s (about 40 min): stage 1 about 11 min (the three full-canvas steps at 100 MP took 6 min 35 s, including model start-up), stage 2 22 min, the rest is loading, enlarging, VAE and saving | stage 1: 3 x 3; stage 2: 7 x 7 tiles of 4096 px on each of 3 steps; about 9 s per tile |
 
-On a 16 GB card, use a two-stage workflow for 200 MP and above. The largest one-pass size that succeeds on 16 GB was not measured (36 MP works; 200 MP does not). The sample images in the repository root (`800mpx-*.jpg`) are by the original author on unknown hardware.
+On a 16 GB card, use a two-stage workflow for 200 MP and above. The full-canvas steps work at 100 MP (stage 1 of the 400 MP run is a one-pass 100 MP render) and fail at 200 MP; sizes in between were not measured. The sample images in the repository root (`800mpx-*.jpg`) are by the original author on unknown hardware.
 
 ## Known behaviour
 
