@@ -95,7 +95,148 @@ def axis_weights(starts, size, device, dtype):
     return weights
 
 
-def tile_conds(c, full_h, full_w, y0, y1, x0, x1):
+ASPECT_TOLERANCE = 0.02  # a reference is cropped per tile only if its aspect ratio matches the canvas within 2 %
+
+
+def axis_positions(start, count, dim, sqrt_area):
+    """Rope positions of `count` 2-cell patches along one axis, starting at latent cell `start`.
+
+    Same formula as ComfyUI's `_axis_from_sqrt_area` (comfy/ldm/minimax/model.py), but the first patch may start
+    at an odd cell: patch k of the full axis starts at cell 2k, so a window starting at cell s has its first patch
+    at k = s / 2. For an even `start` the values are identical to the full axis grid cropped to the window.
+    `dim` is the axis length in cells (even; the canvas padded to the patch grid).
+    """
+    ratio = dim / sqrt_area
+    n = dim // 2
+    k = start / 2.0 + torch.arange(count, dtype=torch.float64)
+    return (k * (ratio / n) + (1.0 - ratio) / 2.0) * 32.0
+
+
+def window_grid(y_start, y_count, x_start, x_count, dim_h, dim_w):
+    """[y_count * x_count, 2] (h, w) positions of a window of 2x2 patches of a dim_h x dim_w frame."""
+    area = math.sqrt(dim_h * dim_w)
+    hh, ww = torch.meshgrid(axis_positions(y_start, y_count, dim_h, area),
+                            axis_positions(x_start, x_count, dim_w, area), indexing="ij")
+    return torch.stack([hh.reshape(-1), ww.reshape(-1)], dim=-1)
+
+
+def reference_window(ref_h, ref_w, full_h, full_w, y0, y1, x0, x1):
+    """(ry0, ry1, rx0, rx1): the part of a ref_h x ref_w reference that matches the tile, in even cells, at least 2 per side."""
+    def axis(ref, full, a, b):
+        scale = ref / full
+        ra = int(round(a * scale / 2.0)) * 2
+        rb = ref if b >= full else int(round(b * scale / 2.0)) * 2
+        ra = min(max(ra, 0), ref - 2)
+        rb = min(max(rb, ra + 2), ref)
+        return ra, rb
+    ry0, ry1 = axis(ref_h, full_h, y0, y1)
+    rx0, rx1 = axis(ref_w, full_w, x0, x1)
+    return ry0, ry1, rx0, rx1
+
+
+def _reference_skip_reason(blk, full_h, full_w):
+    """Why this reference stays whole under "crop to tile", or None when it can be cropped."""
+    if not isinstance(blk, dict) or blk.get("kind") != "image":
+        return "not an image"
+    latent = blk.get("latent")
+    rh, rw = blk.get("latent_h"), blk.get("latent_w")
+    if not torch.is_tensor(latent) or not isinstance(rh, int) or not isinstance(rw, int):
+        return "no usable latent"
+    if latent.ndim < 2 or (latent.shape[-2], latent.shape[-1]) != (rh, rw):
+        return "latent size differs from its block"
+    if rh < 2 or rw < 2 or rh % 2 or rw % 2:
+        return "odd or tiny size"
+    if abs((rw / rh) / (full_w / full_h) - 1.0) > ASPECT_TOLERANCE:
+        return "aspect ratio differs from the canvas"
+    return None
+
+
+def tile_payload(payload, c, frames, full_h, full_w, y0, y1, x0, x1, full_positions, crop_refs, note):
+    """Per-tile copy of the minimax payload for the "full canvas" positions and "crop to tile" references options.
+
+    Returns None (caller keeps the default behaviour) when ComfyUI's PackedLayout or the text length is missing.
+    Never changes the caller's payload, its reference blocks or its latents.
+    """
+    try:
+        from comfy.ldm.minimax.model import PackedLayout
+    except Exception:  # ImportError, or a ComfyUI without the MiniMax model
+        note("import", "H3 tiled detail: comfy.ldm.minimax.model is not available; tile_positions and "
+                       "reference_images fall back to their defaults")
+        return None
+    context = c.get("c_crossattn")
+    old_layout = payload.get("layout")
+    if torch.is_tensor(context) and context.ndim >= 2:
+        text_len = int(context.shape[1])
+    elif old_layout is not None and hasattr(old_layout, "signature"):
+        text_len = int(old_layout.signature[0])
+    else:
+        note("text", "H3 tiled detail: text length unknown; tile_positions and reference_images fall back to their defaults")
+        return None
+
+    out = dict(payload)
+    refs = payload.get("refs")
+    cropped = {}  # index in refs -> (new block, (ry0, ry1, rx0, rx1))
+    if crop_refs and refs:
+        cond = payload.get("cond_video_latents")
+        # cond_video_latents order (model_base._cond_latents): keyframe latents, then each reference's latent
+        n_kf = sum(1 for kf in (payload.get("keyframes") or []) if kf.get("latent") is not None)
+        with_latent = [i for i, r in enumerate(refs) if isinstance(r, dict) and "latent" in r]
+        aligned = isinstance(cond, list) and len(cond) == n_kf + len(with_latent)
+        if not aligned:
+            note("cond", "H3 tiled detail: reference latents do not line up with cond_video_latents; references stay whole")
+        new_cond = list(cond) if aligned else None
+        for pos_in_cond, i in enumerate(with_latent, start=n_kf):
+            blk = refs[i]
+            reason = _reference_skip_reason(blk, full_h, full_w) if aligned else "no cond_video_latents"
+            if reason is None and cond[pos_in_cond].shape != blk["latent"].shape:
+                reason = "cond_video_latents entry differs from the block"
+            if reason is not None:
+                note("ref%d" % i, "H3 tiled detail: reference %d stays whole (%s)", i + 1, reason)
+                continue
+            ry0, ry1, rx0, rx1 = reference_window(blk["latent_h"], blk["latent_w"], full_h, full_w, y0, y1, x0, x1)
+            new = dict(blk)
+            new["latent"] = blk["latent"][..., ry0:ry1, rx0:rx1]
+            new["latent_h"], new["latent_w"] = ry1 - ry0, rx1 - rx0
+            cropped[i] = (new, (ry0, ry1, rx0, rx1))
+            new_cond[pos_in_cond] = cond[pos_in_cond][..., ry0:ry1, rx0:rx1]
+        if cropped:
+            out["refs"] = [cropped[i][0] if i in cropped else r for i, r in enumerate(refs)]
+            out["cond_video_latents"] = new_cond
+
+    pad_h, pad_w = (y1 - y0 + 1) // 2 * 2, (x1 - x0 + 1) // 2 * 2
+    layout = PackedLayout(text_len, frames, pad_h, pad_w, 0, refs=out.get("refs"))
+    if full_positions or cropped:
+        pos = layout.position_ids.clone()
+        if full_positions:
+            hp, wp = (full_h + 1) // 2 * 2, (full_w + 1) // 2 * 2
+            a, b, kind = layout.segments[-1]
+            if kind != "video":
+                raise RuntimeError("H3 tiled detail: the last layout segment is not the target image")
+            window = window_grid(y0, pad_h // 2, x0, pad_w // 2, hp, wp)
+            pos[a:b, 1:3] = window.repeat(frames, 1)
+            if y0 % 2 or x0 % 2:
+                note("odd", "H3 tiled detail: tiles at an odd latent cell get their full-canvas positions from the "
+                            "same formula at half-patch offsets")
+        if full_positions and cropped:
+            # a cropped reference's rows take the full reference grid cropped to its window
+            ref_segments = [s for s in layout.segments if s[2] == "ref_img"]
+            seg_of = {}
+            n = 0
+            for i, r in enumerate(refs):
+                if isinstance(r, dict) and r.get("kind") in ("image", "video", "video_audio"):
+                    seg_of[i] = ref_segments[n]
+                    n += 1
+            for i, (_, (ry0, ry1, rx0, rx1)) in cropped.items():
+                a, b, _ = seg_of[i]
+                grid = window_grid(ry0, (ry1 - ry0) // 2, rx0, (rx1 - rx0) // 2,
+                                   refs[i]["latent_h"], refs[i]["latent_w"])
+                pos[a:b, 1:3] = grid
+        layout.position_ids = pos
+    out["layout"] = layout
+    return out
+
+
+def tile_conds(c, full_h, full_w, y0, y1, x0, x1, frames=1, full_positions=False, crop_refs=False, note=None):
     """Per-tile copy of the model kwargs."""
     out = {}
     for key, value in c.items():
@@ -110,6 +251,12 @@ def tile_conds(c, full_h, full_w, y0, y1, x0, x1):
         payload = dict(payload)
         payload["layout"] = None
         out["minimax_payload"] = payload
+    original = c.get("minimax_payload")
+    if (full_positions or crop_refs) and isinstance(original, dict):
+        tiled = tile_payload(original, c, frames, full_h, full_w, y0, y1, x0, x1, full_positions, crop_refs,
+                             note or (lambda *a: None))
+        if tiled is not None:
+            out["minimax_payload"] = tiled
     return out
 
 
@@ -129,6 +276,10 @@ class H3TiledDetailSteps:
             "optional": {
                 "active_above_mp": ("FLOAT", {"default": 24.0, "min": 0.0, "max": 1000.0, "step": 0.5,
                                               "tooltip": "Canvases at or below this many megapixels run normally, with no tiling. The model's own range ends at about 20 MP, so the node can stay in the workflow at every size."}),
+                "tile_positions": (["tile", "full canvas"], {"default": "tile",
+                                                             "tooltip": "Where each tile sits for the model's position encoding. 'full canvas' gives every tile the positions it has in the whole picture; 'tile' is the original behaviour, each tile positioned as a picture of its own."}),
+                "reference_images": (["whole", "crop to tile"], {"default": "whole",
+                                                                 "tooltip": "What each tile sees of a reference image. 'crop to tile' gives it only the matching part of the reference latents whose aspect ratio matches the canvas (within 2 %); the text encoder's view of each picture stays whole. 'whole' is the original behaviour, every tile gets every reference whole."}),
             },
         }
 
@@ -137,7 +288,10 @@ class H3TiledDetailSteps:
     CATEGORY = "model/patch/minimax"
     DESCRIPTION = "Runs the late, low-noise sampling steps of MiniMax H3 Image on overlapping tiles and blends them back into one latent each step."
 
-    def patch(self, model, tile_below_sigma, tile_size, min_overlap, active_above_mp=24.0):
+    def patch(self, model, tile_below_sigma, tile_size, min_overlap, active_above_mp=24.0,
+              tile_positions="tile", reference_images="whole"):
+        full_positions = tile_positions == "full canvas"
+        crop_refs = reference_images == "crop to tile"
         tile = max(2, (tile_size // LATENT_PX) // 2 * 2)
         overlap = max(2, min(min_overlap // LATENT_PX, tile // 2) // 2 * 2)
         threshold = float(tile_below_sigma)
@@ -157,6 +311,16 @@ class H3TiledDetailSteps:
                 logging.info("H3 tiled step at sigma %.3f: %d x %d tiles of %d x %d px",
                              sigma, len(xs), len(ys), tw * LATENT_PX, th * LATENT_PX)
 
+                seen = set()
+
+                def note(key, message, *args):
+                    # each message once per model call, not once per tile
+                    if key not in seen:
+                        seen.add(key)
+                        (logging.warning if key in ("import", "text", "cond") else logging.info)(message, *args)
+
+                options = x.ndim == 5 and (full_positions or crop_refs)
+                frames = int(x.shape[2]) if x.ndim == 5 else 1
                 n_tiles = len(xs) * len(ys)
                 progress = start_step_progress(c, sigma, n_tiles)
                 done = 0
@@ -168,7 +332,11 @@ class H3TiledDetailSteps:
                 for iy, y0 in enumerate(ys):
                     for ix, x0 in enumerate(xs):
                         y1, x1 = y0 + th, x0 + tw
-                        pred = apply_model(x[..., y0:y1, x0:x1], t, **tile_conds(c, full_h, full_w, y0, y1, x0, x1))
+                        if options:
+                            tile_c = tile_conds(c, full_h, full_w, y0, y1, x0, x1, frames, full_positions, crop_refs, note)
+                        else:
+                            tile_c = tile_conds(c, full_h, full_w, y0, y1, x0, x1)
+                        pred = apply_model(x[..., y0:y1, x0:x1], t, **tile_c)
                         if out is None:
                             out = torch.zeros(tuple(x.shape), device=pred.device, dtype=pred.dtype)
                             total = torch.zeros((full_h, full_w), device=pred.device, dtype=pred.dtype)
