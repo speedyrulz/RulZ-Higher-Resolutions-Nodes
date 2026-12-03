@@ -6,7 +6,7 @@ The node and original workflows are by q5sys ([q5sys/minimax-h3-image-100mpx-and
 
 ## How it works
 
-This pack provides one node, **H3 Tiled Detail Steps** (class `H3TiledDetailSteps`, category `model/patch/minimax`). Place it between the diffusion model loader and the guider/scheduler, as shown in the example workflows.
+This pack's main node is **H3 Tiled Detail Steps** (class `H3TiledDetailSteps`, category `model/patch/minimax`). Place it between the diffusion model loader and the guider/scheduler, as shown in the example workflows. A small helper, **H3 Latent Add Audio (p-h3-image)**, is only needed for two-stage workflows with p-h3-image (see p-h3-image below).
 
 MiniMax H3 Image uses a six-step schedule (sigmas `1.0`, `0.968`, `0.888`, `0.750`, `0.534`, `0.233`, `0`). The node splits that schedule at `tile_below_sigma`:
 
@@ -101,6 +101,7 @@ The node also works with p-h3-image (`p-h3-image_*.safetensors`, conditioned wit
 - **Not tiled:** multi-frame video and image-to-video renders with keyframe images run untiled, with a warning in the console.
 - **Options:** `tile_positions = full canvas` and `reference_images = crop to tile` have no effect on p-h3-image; the node logs a note and uses the defaults.
 - **Edits:** `PH3ImageConditioning` scales reference images to the canvas area at most, so large reference photos stay large, and every tile carries every reference whole. Tiling saves less memory on edits with big references than on text-to-image.
+- **Two-stage workflows:** p-h3-image needs an audio part next to the picture in every latent it samples. ComfyUI adds it only to an empty starting latent, so stage 2, which starts from **VAE Encode**, fails with `index 1 is out of bounds for dimension 0 with size 1`. Put **H3 Latent Add Audio (p-h3-image)** (`H3LatentAddAudio`, also in this pack) between **VAE Encode** and stage 2's sampler, with the model connected. It adds the empty audio part for p-h3-image and passes the latent through unchanged for H3 Image, so the same graph works with both models. A noise mask on the latent keeps working.
 
 Before this version, the node failed on p-h3-image with an error like `shape '[1, 24, 1, 382, 256]' is invalid for input of size 256`.
 
