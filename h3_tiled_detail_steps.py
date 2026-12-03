@@ -23,10 +23,46 @@ With the H3 Image six-step schedule (sigmas 1.0, 0.968, 0.888, 0.750, 0.534, 0.2
 
 import logging
 import math
+import time
 
 import torch
 
 LATENT_PX = 16  # H3 VAE: one latent cell is 16x16 pixels
+
+
+def format_duration(seconds):
+    """`X s` under a minute, `M min S s` above."""
+    seconds = max(0, int(round(seconds)))
+    if seconds < 60:
+        return "%d s" % seconds
+    return "%d min %d s" % divmod(seconds, 60)
+
+
+def start_step_progress(c, sigma, n_tiles):
+    """Progress bar for one tiled model call, or None when it cannot be shown.
+
+    Returns (bar, step_index, total_steps). The sampler's own bar only moves between steps, so the
+    tile loop reports (step_index * n_tiles + tiles_done) out of (total_steps * n_tiles); that rises
+    between the sampler's updates and lands on the value the sampler sends at the end of the step.
+    Nothing is remembered between calls: each call makes its own bar, so a cached patched model never
+    carries a stale value into the next run. A step split into two model calls (CFGGuider with cond and
+    uncond run apart) makes the bar restart once for that step; the shipped workflows do not do that.
+    """
+    options = c.get("transformer_options")
+    sigmas = options.get("sample_sigmas") if isinstance(options, dict) else None
+    if sigmas is None:
+        return None
+    try:
+        import comfy.utils
+    except ImportError:
+        return None
+    flat = torch.as_tensor(sigmas).detach().flatten().float().cpu()
+    total_steps = flat.numel() - 1
+    if total_steps < 1:
+        return None
+    # a schedule that repeats a sigma value maps both steps to the first one (bar may step back once)
+    step_index = int((flat[:-1] - sigma).abs().argmin())
+    return comfy.utils.ProgressBar(total_steps * n_tiles), step_index, total_steps
 
 
 def tile_starts(length, tile, min_overlap):
@@ -121,6 +157,11 @@ class H3TiledDetailSteps:
                 logging.info("H3 tiled step at sigma %.3f: %d x %d tiles of %d x %d px",
                              sigma, len(xs), len(ys), tw * LATENT_PX, th * LATENT_PX)
 
+                n_tiles = len(xs) * len(ys)
+                progress = start_step_progress(c, sigma, n_tiles)
+                done = 0
+                started = time.perf_counter()
+                tile_started = started
                 out = None
                 total = None
                 wy = wx = None
@@ -136,7 +177,21 @@ class H3TiledDetailSteps:
                         weight = wy[iy][:, None] * wx[ix][None, :]
                         out[..., y0:y1, x0:x1] += pred * weight
                         total[y0:y1, x0:x1] += weight
+                        if pred.is_cuda:
+                            # wait for this tile's GPU work, so its time and the bar are not ahead of it
+                            torch.cuda.synchronize(pred.device)
                         del pred
+                        done += 1
+                        now = time.perf_counter()
+                        line = "H3 tile %d/%d at sigma %.3f: %.1f s" % (done, n_tiles, sigma, now - tile_started)
+                        if done < n_tiles:
+                            line += ", about %s left in this step" % format_duration(
+                                (now - started) / done * (n_tiles - done))
+                        logging.info(line)
+                        tile_started = now
+                        if progress is not None:
+                            # may raise ComfyUI's interrupt exception (Cancel); let it propagate
+                            progress[0].update_absolute(progress[1] * n_tiles + done, progress[2] * n_tiles)
                 return out / total
 
             # the earlier wrapper stays outermost: it sees the full canvas as it would without this node
