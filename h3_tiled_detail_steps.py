@@ -469,5 +469,50 @@ class H3TiledDetailSteps:
         return (patched,)
 
 
-NODE_CLASS_MAPPINGS = {"H3TiledDetailSteps": H3TiledDetailSteps}
-NODE_DISPLAY_NAME_MAPPINGS = {"H3TiledDetailSteps": "H3 Tiled Detail Steps"}
+def add_audio_part(latent_format, samples):
+    """`samples` with the empty audio part an audio+video H3 model needs, or unchanged when it is not needed.
+
+    ComfyUI adds that part only to an all-zero starting latent (comfy.sample.fix_empty_latent_channels). A latent
+    from VAE Encode has picture content, so it reaches an audio+video model (p-h3-image) without the part and the
+    model fails ("index 1 is out of bounds"). This calls the model's own `fix_empty_latent`, which keeps the
+    picture and adds zero audio of the matching length.
+    """
+    if getattr(samples, "is_nested", False) or samples.ndim != 5:
+        return samples
+    if type(latent_format).__name__ != "MiniMaxH3AV" or not hasattr(latent_format, "fix_empty_latent"):
+        return samples
+    if samples.shape[1] < 24:
+        return samples
+    return latent_format.fix_empty_latent(samples)
+
+
+class H3LatentAddAudio:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL", {"tooltip": "The model the latent will be sampled with. Only the audio+video H3 model (p-h3-image) needs the audio part; for any other model the latent passes through unchanged."}),
+                "samples": ("LATENT", {"tooltip": "A picture latent, for example from VAE Encode."}),
+            },
+        }
+
+    RETURN_TYPES = ("LATENT",)
+    FUNCTION = "add"
+    CATEGORY = "latent/minimax"
+    DESCRIPTION = ("Gives a picture latent (for example from VAE Encode) the empty audio part that p-h3-image needs, so it "
+                   "can be sampled with p-h3-image, for example in stage 2 of a two-stage workflow. Latents for other models "
+                   "and latents that already have the part pass through unchanged.")
+
+    def add(self, model, samples):
+        latent_format = model.get_model_object("latent_format")
+        new = add_audio_part(latent_format, samples["samples"])
+        if new is samples["samples"]:
+            return (samples,)
+        # a plain noise_mask stays as it is: the sampler applies it to the picture and fully denoises the audio part
+        out = dict(samples)
+        out["samples"] = new
+        return (out,)
+
+
+NODE_CLASS_MAPPINGS = {"H3TiledDetailSteps": H3TiledDetailSteps, "H3LatentAddAudio": H3LatentAddAudio}
+NODE_DISPLAY_NAME_MAPPINGS = {"H3TiledDetailSteps": "H3 Tiled Detail Steps", "H3LatentAddAudio": "H3 Latent Add Audio (p-h3-image)"}

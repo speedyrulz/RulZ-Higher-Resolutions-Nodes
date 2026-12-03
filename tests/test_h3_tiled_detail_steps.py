@@ -810,3 +810,64 @@ def test_three_d_without_shapes_passes_through(h3, caplog):
     assert len(model.calls) == 1 and model.calls[0][0] is x
     assert torch.equal(out, x * 2.0)
     assert len(_warnings(caplog)) == 1
+
+
+# ---- H3 Latent Add Audio (p-h3-image stage 2) ----
+
+class MiniMaxH3AV:
+    """Stand-in with ComfyUI's class name; fix_empty_latent mirrors comfy.latent_formats.MiniMaxH3AV."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def fix_empty_latent(self, latent):
+        self.calls += 1
+        frames_per_token = (1, 4, 4, 4, 4)
+        frame_count = sum(frames_per_token[i % 5] for i in range(latent.shape[2]))
+        audio = latent.new_zeros((latent.shape[0], 32, 2, round(frame_count * 5.0 / 3.0)))
+        return ("nested", latent[:, :24].clone(), audio)
+
+
+class OtherFormat:
+    def fix_empty_latent(self, latent):
+        raise AssertionError("must not be called")
+
+
+class FormatModel:
+    def __init__(self, fmt):
+        self.fmt = fmt
+
+    def get_model_object(self, name):
+        assert name == "latent_format"
+        return self.fmt
+
+
+def test_add_audio_for_av_model(h3):
+    fmt = MiniMaxH3AV()
+    lat = torch.randn(1, 24, 1, 6, 8)
+    mask = torch.ones(1, 6, 8)
+    (out,) = h3.H3LatentAddAudio().add(FormatModel(fmt), {"samples": lat, "noise_mask": mask, "batch_index": [0]})
+    assert fmt.calls == 1
+    kind, video, audio = out["samples"]
+    assert kind == "nested" and torch.equal(video, lat) and audio.shape == (1, 32, 2, 2)
+    assert out["noise_mask"] is mask and out["batch_index"] == [0]
+
+
+def test_add_audio_passes_through(h3):
+    lat = torch.randn(1, 24, 1, 6, 8)
+    node = h3.H3LatentAddAudio()
+    samples = {"samples": lat}
+    # another model (H3 Image): unchanged, same dict
+    assert node.add(FormatModel(OtherFormat()), samples)[0] is samples
+    # already nested, 4-D, or too few channels: unchanged
+    fmt = MiniMaxH3AV()
+    nested = types.SimpleNamespace(is_nested=True, ndim=5)
+    assert node.add(FormatModel(fmt), {"samples": nested})[0]["samples"] is nested
+    assert node.add(FormatModel(fmt), {"samples": torch.randn(1, 24, 6, 8)})[0]["samples"].ndim == 4
+    assert node.add(FormatModel(fmt), {"samples": torch.randn(1, 16, 1, 6, 8)})[0]["samples"].shape[1] == 16
+    assert fmt.calls == 0
+
+
+def test_add_audio_node_registered(h3):
+    assert h3.NODE_CLASS_MAPPINGS["H3LatentAddAudio"] is h3.H3LatentAddAudio
+    assert "H3LatentAddAudio" in h3.NODE_DISPLAY_NAME_MAPPINGS
