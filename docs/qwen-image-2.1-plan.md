@@ -2,7 +2,7 @@
 
 Goal: render very large images (100 MP and up) with Qwen-Image-2.1 Turbo in ComfyUI, using this pack's tiled-step node, on a 16 GB card.
 
-Status: plan only. Nothing below has been built or run yet.
+Status: built (node changes, CPU tests, the two example workflows, README section). Not yet run on a GPU.
 
 ## Starting point
 
@@ -48,7 +48,7 @@ Stages 2 and up use a subject-free prompt for the tiles (as the H3 two-stage wor
 
 1. **Latent scale from the model.** Read `latent_format.spacial_downscale_ratio` from the patched model instead of the hard-coded `LATENT_PX = 16`; fall back to 16 when it is missing. Same value for both models today, but keeps px-based settings correct for any future model.
 2. **Tile size default per model.** `tile_size = 0` means "the model's native size": 4096 for MiniMax H3 Image, 2048 for Qwen-Image-2.1 (detected from the latent format's class name), 4096 otherwise. Existing workflows that store 4096 keep it.
-3. **Lower limits.** Allow `tile_size` down to 512 and `min_overlap` down to 32 px, so smaller-native models can be tiled.
+3. **Automatic settings.** `tile_size`, `min_overlap` and `active_above_mp` accept `0` for automatic: the native tile, a quarter of the tile, and 1.5 tiles' area. Their minimums are now `0`, so any tile size can be set by hand.
 4. **Generic names in logs and docs.** Log lines read `Tiled step at sigma ...` and `Tile 7/49 ...`. The node gets a generic display name; its class id stays `H3TiledDetailSteps` so saved workflows keep loading.
 5. **MiniMax-only options stay MiniMax-only.** `tile_positions = full canvas` and `reference_images = crop to tile` log a note and fall back to defaults on any non-MiniMax model (as they already do for p-h3-image).
 6. **Tooltips.** `tile_below_sigma` tooltip covers both models: on Qwen-Image-2.1 with `simple` and 8 steps, `0.80` tiles the last five steps; set `1.0` in enlarged stages.
@@ -62,7 +62,7 @@ Stages 2 and up use a subject-free prompt for the tiles (as the H3 two-stage wor
 
 ## Example workflows
 
-Built from the official `image_qwen_image_2_1_turbo_t2i` template's loaders and encoder (UNETLoader, CLIPLoader `qwen_image`, VAELoader, TextEncodeQwenImage21, QwenImage21Cache), with a `KSampler` (`lcm` / `simple`) per stage as in the table above:
+Built from the official `image_qwen_image_2_1_turbo_t2i` template's loaders and encoder (UNETLoader, CLIPLoader `qwen_image`, VAELoader, TextEncodeQwenImage21; the experimental QwenImage21Cache node is left out, since its default is the same as leaving it out), with a `KSampler` (`lcm` / `simple`) per stage as in the table above:
 
 - `qwen_image_2.1_turbo_100mpx_three_stage.json`: stages 1-3 above.
 - `qwen_image_2.1_turbo_400mpx_four_stage.json`: stages 1-4.

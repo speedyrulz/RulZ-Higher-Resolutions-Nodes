@@ -8,6 +8,7 @@ Set H3_TEST_DIR to load the node from another folder (used to run the tests agai
 """
 import importlib.util
 import json
+import logging
 import os
 import sys
 
@@ -305,12 +306,12 @@ def test_tile_log_lines(h3, caplog):
     with caplog.at_level("INFO"):
         call(make_wrapper(h3), Recorder(), x, sigma=0.534)
     messages = [r.getMessage() for r in caplog.records]
-    assert sum(m.startswith("H3 tiled step at sigma 0.534:") for m in messages) == 1
-    tile_lines = [m for m in messages if m.startswith("H3 tile ")]
+    assert sum(m.startswith("Tiled step at sigma 0.534:") for m in messages) == 1
+    tile_lines = [m for m in messages if m.startswith("Tile ")]
     assert len(tile_lines) == n
-    assert tile_lines[0].startswith("H3 tile 1/%d at sigma 0.534: " % n)
+    assert tile_lines[0].startswith("Tile 1/%d at sigma 0.534: " % n)
     assert " left in this step" in tile_lines[0]
-    assert tile_lines[-1].startswith("H3 tile %d/%d at sigma 0.534: " % (n, n))
+    assert tile_lines[-1].startswith("Tile %d/%d at sigma 0.534: " % (n, n))
     assert "left" not in tile_lines[-1]
 
 
@@ -798,8 +799,8 @@ def test_packed_tile_log_lines(h3, caplog):
     with caplog.at_level("INFO"):
         call(make_wrapper(h3), PackedRecorder(), x, sigma=0.534, c={"latent_shapes": shapes})
     messages = [r.getMessage() for r in caplog.records]
-    assert sum(m.startswith("H3 tiled step at sigma 0.534:") for m in messages) == 1
-    assert sum(m.startswith("H3 tile ") for m in messages) == n
+    assert sum(m.startswith("Tiled step at sigma 0.534:") for m in messages) == 1
+    assert sum(m.startswith("Tile ") for m in messages) == n
 
 
 def test_three_d_without_shapes_passes_through(h3, caplog):
@@ -871,3 +872,152 @@ def test_add_audio_passes_through(h3):
 def test_add_audio_node_registered(h3):
     assert h3.NODE_CLASS_MAPPINGS["H3LatentAddAudio"] is h3.H3LatentAddAudio
     assert "H3LatentAddAudio" in h3.NODE_DISPLAY_NAME_MAPPINGS
+
+
+# ---- model detection and Qwen-Image-2.1 ----
+
+class QwenImage21:
+    """Stand-in with ComfyUI's class name for the Qwen-Image-2.1 latent format."""
+    spacial_downscale_ratio = 16
+
+
+class MiniMaxH3Video:
+    spacial_downscale_ratio = 16
+
+
+class ScaleEight:
+    spacial_downscale_ratio = 8
+
+
+class FormatPatcher(FakePatcher):
+    def __init__(self, fmt, model_options=None):
+        super().__init__(model_options)
+        self.fmt = fmt
+
+    def clone(self):
+        return FormatPatcher(self.fmt, dict(self.model_options))
+
+    def get_model_object(self, name):
+        assert name == "latent_format"
+        return self.fmt
+
+
+def format_wrapper(h3, fmt, sigma_below=1.0, tile_px=0, overlap_px=0, active_mp=0.0, **opts):
+    patched = h3.H3TiledDetailSteps().patch(FormatPatcher(fmt), sigma_below, tile_px, overlap_px, active_mp, **opts)[0]
+    return patched.model_options["model_function_wrapper"]
+
+
+@pytest.mark.parametrize("fmt,want", [
+    (QwenImage21(), ("qwen_image21", 16)),
+    (MiniMaxH3Video(), ("minimax", 16)),
+    (MiniMaxH3AV(), ("minimax", 16)),  # no spacial_downscale_ratio on this stand-in: fallback 16
+    (ScaleEight(), ("other", 8)),
+    (OtherFormat(), ("other", 16)),
+])
+def test_model_profile(h3, fmt, want):
+    assert h3.model_profile(FormatPatcher(fmt)) == want
+
+
+def test_model_profile_without_latent_format(h3):
+    assert h3.model_profile(FakePatcher()) == ("other", 16)
+
+
+def _tile_shapes(model):
+    return {tuple(call[0].shape[-2:]) for call in model.calls}
+
+
+def test_qwen_auto_tile_size(h3, caplog):
+    # 4096 x 4096 px Qwen canvas: auto tiles of 2048 px (128 cells), auto overlap 512 px -> 3 x 3
+    x = torch.randn(1, 64, 256, 256)
+    model = Recorder()
+    with caplog.at_level(logging.INFO):
+        out = call(format_wrapper(h3, QwenImage21()), model, x, sigma=0.666)
+    assert len(model.calls) == 9
+    assert _tile_shapes(model) == {(128, 128)}
+    assert torch.allclose(out, x * 2.0, atol=1e-5)
+    assert any(r.getMessage() == "Tiled step at sigma 0.666: 3 x 3 tiles of 2048 x 2048 px" for r in caplog.records)
+
+
+def test_minimax_auto_tile_size(h3):
+    # 8192 x 4096 px canvas with the H3 format: auto tiles of 4096 px (256 cells), overlap 1024 px
+    x = torch.randn(1, 2, 1, 256, 512)
+    model = Recorder()
+    call(format_wrapper(h3, MiniMaxH3Video()), model, x, sigma=0.5)
+    assert _tile_shapes(model) == {(256, 256)}
+    assert len(model.calls) == len(h3.tile_starts(512, 256, 64)[0])
+
+
+def test_explicit_tile_size_wins(h3):
+    x = torch.randn(1, 64, 256, 256)
+    model = Recorder()
+    call(format_wrapper(h3, QwenImage21(), tile_px=1024, overlap_px=256), model, x)
+    assert _tile_shapes(model) == {(64, 64)}
+
+
+def test_latent_scale_from_format(h3):
+    # 8 px per cell: a 64 px tile is 8 cells
+    x = torch.randn(1, 4, 40, 40)
+    model = Recorder()
+    call(format_wrapper(h3, ScaleEight(), tile_px=64, overlap_px=16, active_mp=0.001), model, x)
+    assert _tile_shapes(model) == {(8, 8)}
+
+
+@pytest.mark.parametrize("cells,tiled", [((128, 160), False), ((156, 156), False), ((160, 160), True), ((192, 192), True)])
+def test_qwen_auto_active_above(h3, cells, tiled):
+    # automatic threshold: 1.5 tiles' area = 24576 cells (6.3 MP) for 2048 px Qwen tiles
+    x = torch.randn(1, 64, *cells)
+    model = Recorder()
+    call(format_wrapper(h3, QwenImage21()), model, x)
+    assert (len(model.calls) > 1) == tiled
+    if not tiled:
+        assert model.calls[0][0] is x
+
+
+def test_explicit_active_above_wins(h3):
+    x = torch.randn(1, 64, 192, 192)  # 9.4 MP
+    model = Recorder()
+    call(format_wrapper(h3, QwenImage21(), active_mp=10.0), model, x)
+    assert len(model.calls) == 1
+
+
+def test_qwen_kwargs_pass_through(h3):
+    # ref_latents (a list), image_slots and the prefix K/V cache reach every tile as the same objects;
+    # a canvas-shaped control latent is cropped like the picture
+    x = torch.randn(2, 64, 256, 256)
+    refs = [torch.randn(1, 64, 64, 48)]
+    slots = [5]
+    cache = object()
+    control = torch.randn(2, 129, 256, 256)
+    model = Recorder()
+    out = call(format_wrapper(h3, QwenImage21()), model, x,
+               c={"ref_latents": refs, "image_slots": slots, "prefix_cache": cache, "control": control})
+    ys, th = h3.tile_starts(256, 128, 32)
+    xs, tw = h3.tile_starts(256, 128, 32)
+    assert len(model.calls) == len(ys) * len(xs)
+    i = 0
+    for y in ys:
+        for xx in xs:
+            tile_x, _, c = model.calls[i]
+            assert tile_x.ndim == 4 and torch.equal(tile_x, x[..., y:y + th, xx:xx + tw])
+            assert c["ref_latents"] is refs and c["image_slots"] is slots and c["prefix_cache"] is cache
+            assert torch.equal(c["control"], control[..., y:y + th, xx:xx + tw])
+            i += 1
+    assert torch.allclose(out, x * 2.0, atol=1e-5)
+
+
+@pytest.mark.parametrize("opts", [{"tile_positions": "full canvas"}, {"reference_images": "crop to tile"}])
+def test_qwen_minimax_options_fall_back(h3, caplog, opts):
+    x = torch.randn(1, 64, 256, 256)
+    model = Recorder()
+    with caplog.at_level(logging.INFO):
+        out = call(format_wrapper(h3, QwenImage21(), **opts), model, x, c={"minimax_payload": {"layout": None}})
+    assert torch.allclose(out, x * 2.0, atol=1e-5)
+    notes = [r for r in caplog.records if "only for MiniMax H3 Image" in r.getMessage()]
+    assert len(notes) == 1
+
+
+def test_qwen_steps_above_threshold_run_whole(h3):
+    x = torch.randn(1, 64, 256, 256)
+    model = Recorder()
+    call(format_wrapper(h3, QwenImage21(), sigma_below=0.8), model, x, sigma=0.857)
+    assert len(model.calls) == 1 and model.calls[0][0] is x

@@ -1,4 +1,4 @@
-"""H3 Tiled Detail Steps: a ComfyUI model patch for MiniMax H3 Image and p-h3-image at very large sizes.
+"""Tiled Detail Steps: a ComfyUI model patch for MiniMax H3 Image, p-h3-image and Qwen-Image-2.1 at very large sizes.
 
 Sampling steps whose sigma is at or below `tile_below_sigma` are evaluated on overlapping
 tiles of the latent instead of on the whole canvas. Each tile goes through the model as an
@@ -12,6 +12,10 @@ p-h3-image (the audio+video H3 model) is tiled too. Its sampler packs video and 
 gets its video crop and the whole audio, the video predictions are blended, and the audio predictions are averaged
 over the tiles. Only one-frame renders without keyframe latents are tiled; anything else runs untiled with a warning.
 tile_positions 'full canvas' and reference_images 'crop to tile' are not available for p-h3-image yet.
+
+Qwen-Image-2.1 (and Turbo) is tiled through the same picture-latent path. Its native size is about 4 MP, so the
+automatic tile size is 2048 px instead of H3's 4096 px. Its text prefix cache is keyed on the canvas shape, and all
+tiles of a step share one shape, so the tiles share one cache entry.
 
 Install: clone this repo into ComfyUI/custom_nodes/ (or copy this one file there) and restart ComfyUI.
 Use:     Load Diffusion Model -> H3 Tiled Detail Steps -> (guider and scheduler as before).
@@ -32,7 +36,34 @@ import time
 
 import torch
 
-LATENT_PX = 16  # H3 VAE: one latent cell is 16x16 pixels
+LATENT_PX = 16  # fallback scale: one latent cell is 16x16 pixels (H3 and Qwen-Image-2.1 VAEs)
+
+# native tile edge in pixels per model family; tile_size 0 picks it
+NATIVE_TILE_PX = {"minimax": 4096, "qwen_image21": 2048, "other": 4096}
+
+
+def model_profile(model):
+    """(family, pixels per latent cell) of a ComfyUI model patcher, read from its latent format.
+
+    family is "minimax", "qwen_image21" or "other". Anything that cannot be read falls back to ("other", 16).
+    """
+    try:
+        latent_format = model.get_model_object("latent_format")
+    except Exception:
+        return "other", LATENT_PX
+    name = type(latent_format).__name__
+    if name.startswith("MiniMax"):
+        family = "minimax"
+    elif name == "QwenImage21":
+        family = "qwen_image21"
+    else:
+        family = "other"
+    scale = getattr(latent_format, "spacial_downscale_ratio", None)
+    try:
+        scale = int(scale)
+    except (TypeError, ValueError):
+        scale = LATENT_PX
+    return family, scale if scale > 0 else LATENT_PX
 
 
 def format_duration(seconds):
@@ -315,35 +346,43 @@ class H3TiledDetailSteps:
             "required": {
                 "model": ("MODEL",),
                 "tile_below_sigma": ("FLOAT", {"default": 0.60, "min": 0.0, "max": 1.0, "step": 0.01,
-                                               "tooltip": "Steps starting at or below this sigma run tile by tile. 0.30 = last step, 0.60 = last two, 0.80 = last three (six-step H3 Image schedule; other schedules, such as p-h3-image's, put their steps elsewhere). 0 disables tiling."}),
-                "tile_size": ("INT", {"default": 4096, "min": 1024, "max": 8192, "step": 32,
-                                      "tooltip": "Tile edge in pixels. 4096 is the model's 16 MP sweet spot."}),
-                "min_overlap": ("INT", {"default": 1024, "min": 64, "max": 4096, "step": 32,
-                                        "tooltip": "Minimum overlap between neighbouring tiles in pixels. Tiles are spread evenly, so the real overlap is at least this."}),
+                                               "tooltip": "Steps starting at or below this sigma run tile by tile; 1.0 tiles every step (enlarged stages), 0 disables tiling. Six-step H3 Image schedule: 0.30 = last step, 0.60 = last two, 0.80 = last three. Qwen-Image-2.1 with lcm/simple at 8 steps: 0.80 = last five. Other schedules put their steps elsewhere; the console line 'Tiled step at sigma ...' shows them."}),
+                "tile_size": ("INT", {"default": 0, "min": 0, "max": 8192, "step": 32,
+                                      "tooltip": "Tile edge in pixels. 0 = the model's native size: 4096 (16 MP) for MiniMax H3, 2048 (4 MP) for Qwen-Image-2.1, 4096 for other models."}),
+                "min_overlap": ("INT", {"default": 0, "min": 0, "max": 4096, "step": 32,
+                                        "tooltip": "Minimum overlap between neighbouring tiles in pixels, at most half the tile. Tiles are spread evenly, so the real overlap is at least this. 0 = a quarter of the tile (1024 for 4096 px tiles, 512 for 2048 px tiles)."}),
             },
             "optional": {
-                "active_above_mp": ("FLOAT", {"default": 24.0, "min": 0.0, "max": 1000.0, "step": 0.5,
-                                              "tooltip": "Canvases at or below this many megapixels run normally, with no tiling. The model's own range ends at about 20 MP, so the node can stay in the workflow at every size."}),
+                "active_above_mp": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1000.0, "step": 0.5,
+                                              "tooltip": "Canvases at or below this many megapixels run normally, with no tiling, so the node can stay in the workflow at every size. 0 = automatic: 1.5 tiles' area (about 24 MP with 4096 px tiles, 6 MP with 2048 px tiles)."}),
                 "tile_positions": (["tile", "full canvas"], {"default": "tile",
-                                                             "tooltip": "Where each tile sits for the model's position encoding. 'full canvas' gives every tile the positions it has in the whole picture; 'tile' is the original behaviour, each tile positioned as a picture of its own."}),
+                                                             "tooltip": "MiniMax H3 Image only. Where each tile sits for the model's position encoding. 'full canvas' gives every tile the positions it has in the whole picture; 'tile' is the original behaviour, each tile positioned as a picture of its own."}),
                 "reference_images": (["whole", "crop to tile"], {"default": "whole",
-                                                                 "tooltip": "What each tile sees of a reference image. 'crop to tile' gives it only the matching part of the reference latents whose aspect ratio matches the canvas (within 2 %); the text encoder's view of each picture stays whole. 'whole' is the original behaviour, every tile gets every reference whole."}),
+                                                                 "tooltip": "MiniMax H3 Image only. What each tile sees of a reference image. 'crop to tile' gives it only the matching part of the reference latents whose aspect ratio matches the canvas (within 2 %); the text encoder's view of each picture stays whole. 'whole' is the original behaviour, every tile gets every reference whole."}),
             },
         }
 
     RETURN_TYPES = ("MODEL",)
     FUNCTION = "patch"
-    CATEGORY = "model/patch/minimax"
-    DESCRIPTION = "Runs the late, low-noise sampling steps of MiniMax H3 Image and p-h3-image on overlapping tiles and blends them back into one latent each step."
+    CATEGORY = "model/patch"
+    DESCRIPTION = ("Runs the late, low-noise sampling steps of MiniMax H3 Image, p-h3-image and Qwen-Image-2.1 on "
+                   "overlapping tiles and blends them back into one latent each step.")
 
-    def patch(self, model, tile_below_sigma, tile_size, min_overlap, active_above_mp=24.0,
+    def patch(self, model, tile_below_sigma, tile_size, min_overlap, active_above_mp=0.0,
               tile_positions="tile", reference_images="whole"):
+        family, latent_px = model_profile(model)
         full_positions = tile_positions == "full canvas"
         crop_refs = reference_images == "crop to tile"
-        tile = max(2, (tile_size // LATENT_PX) // 2 * 2)
-        overlap = max(2, min(min_overlap // LATENT_PX, tile // 2) // 2 * 2)
+        tile_px = int(tile_size) if tile_size and tile_size > 0 else NATIVE_TILE_PX[family]
+        overlap_px = int(min_overlap) if min_overlap and min_overlap > 0 else tile_px // 4
+        tile = max(2, (tile_px // latent_px) // 2 * 2)
+        overlap = max(2, min(overlap_px // latent_px, tile // 2) // 2 * 2)
         threshold = float(tile_below_sigma)
-        min_cells = float(active_above_mp) * 1e6 / (LATENT_PX * LATENT_PX)
+        if active_above_mp and active_above_mp > 0:
+            min_cells = float(active_above_mp) * 1e6 / (latent_px * latent_px)
+        else:
+            min_cells = 1.5 * tile * tile
+        minimax_options = family != "qwen_image21"  # unknown models keep the old behaviour
 
         previous = model.model_options.get("model_function_wrapper")
 
@@ -357,7 +396,7 @@ class H3TiledDetailSteps:
                         return apply_model(x, t, **c)
                     reason = packed_skip_reason(x, shapes, c.get("minimax_payload"))
                     if reason is not None:
-                        logging.warning("H3 tiled detail: not tiling this step: %s", reason)
+                        logging.warning("Tiled detail: not tiling this step: %s", reason)
                         return apply_model(x, t, **c)
                     packed = shapes
                     full_h, full_w = int(shapes[0][-2]), int(shapes[0][-1])
@@ -365,7 +404,7 @@ class H3TiledDetailSteps:
                     full_h, full_w = x.shape[-2], x.shape[-1]
                 else:
                     if sigma <= threshold:
-                        logging.warning("H3 tiled detail: not tiling this step: the input is a %d-D tensor, "
+                        logging.warning("Tiled detail: not tiling this step: the input is a %d-D tensor, "
                                         "neither a picture latent nor a valid packed latent", x.ndim)
                     return apply_model(x, t, **c)
                 if sigma > threshold or full_h * full_w <= min_cells or (full_h <= tile and full_w <= tile):
@@ -373,8 +412,8 @@ class H3TiledDetailSteps:
 
                 ys, th = tile_starts(full_h, tile, overlap)
                 xs, tw = tile_starts(full_w, tile, overlap)
-                logging.info("H3 tiled step at sigma %.3f: %d x %d tiles of %d x %d px",
-                             sigma, len(xs), len(ys), tw * LATENT_PX, th * LATENT_PX)
+                logging.info("Tiled step at sigma %.3f: %d x %d tiles of %d x %d px",
+                             sigma, len(xs), len(ys), tw * latent_px, th * latent_px)
 
                 seen = set()
 
@@ -387,7 +426,10 @@ class H3TiledDetailSteps:
                 if packed is not None and (full_positions or crop_refs):
                     note("packed", "H3 tiled detail: tile_positions 'full canvas' and reference_images 'crop to tile' "
                                    "are not available for the audio+video model (p-h3-image) yet; using the defaults")
-                options = x.ndim == 5 and (full_positions or crop_refs)
+                if (full_positions or crop_refs) and not minimax_options:
+                    note("family", "Tiled detail: tile_positions 'full canvas' and reference_images 'crop to tile' "
+                                   "are only for MiniMax H3 Image; using the defaults")
+                options = minimax_options and x.ndim == 5 and (full_positions or crop_refs)
                 frames = int(x.shape[2]) if x.ndim == 5 else 1
                 n_tiles = len(xs) * len(ys)
                 progress = start_step_progress(c, sigma, n_tiles)
@@ -443,7 +485,7 @@ class H3TiledDetailSteps:
                         del pred
                         done += 1
                         now = time.perf_counter()
-                        line = "H3 tile %d/%d at sigma %.3f: %.1f s" % (done, n_tiles, sigma, now - tile_started)
+                        line = "Tile %d/%d at sigma %.3f: %.1f s" % (done, n_tiles, sigma, now - tile_started)
                         if done < n_tiles:
                             line += ", about %s left in this step" % format_duration(
                                 (now - started) / done * (n_tiles - done))
@@ -515,4 +557,4 @@ class H3LatentAddAudio:
 
 
 NODE_CLASS_MAPPINGS = {"H3TiledDetailSteps": H3TiledDetailSteps, "H3LatentAddAudio": H3LatentAddAudio}
-NODE_DISPLAY_NAME_MAPPINGS = {"H3TiledDetailSteps": "H3 Tiled Detail Steps", "H3LatentAddAudio": "H3 Latent Add Audio (p-h3-image)"}
+NODE_DISPLAY_NAME_MAPPINGS = {"H3TiledDetailSteps": "Tiled Detail Steps (H3, Qwen Image 2.1)", "H3LatentAddAudio": "H3 Latent Add Audio (p-h3-image)"}
