@@ -2,7 +2,7 @@
 
 Goal: render very large images (100 MP and up) with Qwen-Image-2.1 Turbo in ComfyUI, using this pack's tiled-step node, on a 16 GB card.
 
-Status: built (node changes, CPU tests, the two example workflows, README section). Not yet run on a GPU.
+Status: built and tested on a GPU (RTX 4060 Ti 16 GB, 2026-12-04): both example workflows pass on 16 GB with no visible seams. Results are in the README (Tested results, Qwen-Image-2.1 results). Open: tune the denoise of the enlarged stages, which soften mid-sized structure.
 
 ## Starting point
 
@@ -67,9 +67,9 @@ Built from the official `image_qwen_image_2_1_turbo_t2i` template's loaders and 
 - `qwen_image_2.1_turbo_100mpx_three_stage.json`: stages 1-3 above.
 - `qwen_image_2.1_turbo_400mpx_four_stage.json`: stages 1-4.
 
-Both use `VAEEncodeTiled` / `VAEDecodeTiled` from stage 2 on. Both are marked untested in the README until run.
+Both use `VAEEncodeTiled` / `VAEDecodeTiled` from stage 2 on.
 
-## Testing on GPU (only with your go-ahead)
+## Testing on GPU (done 2026-12-04, all five passed; results in the README)
 
 Nothing here runs on a GPU without your explicit permission. Suggested order once you approve:
 

@@ -50,8 +50,8 @@ The workflows live in `example_workflows/`. ComfyUI lists a node pack's `example
 | `400mpx_clean.json` | Two stages: 100 MP base, enlarged 2x, then last three steps on tiles | about 400 MP (19968 x 19968) | Tested on a 16 GB card (about 40 min). |
 | `200mpx_two_stage_16gb.json` | Same two-stage graph with a 50 MP base | about 200 MP (14144 x 14144) | Tested on a 16 GB card. |
 | `100mpx_one_pass_tile_prompt.json` | One pass at 100 MP, with a separate subject-free prompt for the tiled steps | 100 MP (9984 x 9984) | The same prompt switch was tested at 36 MP (see Tested results); this 100 MP file has not been run yet. |
-| `qwen_image_2.1_turbo_100mpx_three_stage.json` | Qwen-Image-2.1 Turbo: 2048 x 2048 base, enlarged 2x then 2.5x, every enlarged step on tiles (see Qwen-Image-2.1 below) | 104.9 MP (10240 x 10240) | Not yet run. Uses only built-in ComfyUI nodes and this pack. |
-| `qwen_image_2.1_turbo_400mpx_four_stage.json` | Same, enlarged 2x, 2x, then 2.5x | 419.4 MP (20480 x 20480) | Not yet run. |
+| `qwen_image_2.1_turbo_100mpx_three_stage.json` | Qwen-Image-2.1 Turbo: 2048 x 2048 base, enlarged 2x then 2.5x, every enlarged step on tiles (see Qwen-Image-2.1 below) | 104.9 MP (10240 x 10240) | Tested on a 16 GB card (about 17 min). Uses only built-in ComfyUI nodes and this pack. |
+| `qwen_image_2.1_turbo_400mpx_four_stage.json` | Same, enlarged 2x, 2x, then 2.5x | 419.4 MP (20480 x 20480) | Tested on a 16 GB card (about 63 min). |
 | `p_h3_image_400mpx_two_stage.json` | `400mpx_clean.json` for p-h3-image: same two stages, with the changes p-h3-image needs (see p-h3-image below) | about 400 MP | Not yet run as shipped. Stage 1 of the same graph passed at 100 MP; stage 2 is untested. |
 
 ### Sizing and two-stage rendering
@@ -121,7 +121,7 @@ At 36 MP both images look smeary at 1:1 with and without tiling, so that comes f
 
 ## Qwen-Image-2.1
 
-The node also works with Qwen-Image-2.1 and Qwen-Image-2.1 Turbo (`qwen_image_2.1*.safetensors`, conditioned with `TextEncodeQwenImage21`). This is new and **not yet tested on a GPU**; the CPU tests cover the tiling itself.
+The node also works with Qwen-Image-2.1 and Qwen-Image-2.1 Turbo (`qwen_image_2.1*.safetensors`, conditioned with `TextEncodeQwenImage21`). Tested on a 16 GB card up to 419 MP (see Qwen-Image-2.1 results under Tested results).
 
 What differs from H3 Image, from ComfyUI's Qwen-Image-2.1 code:
 
@@ -130,6 +130,7 @@ What differs from H3 Image, from ComfyUI's Qwen-Image-2.1 code:
 - **Fixed schedule.** Qwen-Image-2.1's shift is fixed (`0.69`), so `lcm` / `simple` at 8 steps is always sigma `1.0`, `0.933`, `0.857`, `0.769`, `0.666`, `0.545`, `0.399`, `0.222`, `0`, at every size. A `ModelSampling*` node in the workflow changes this; the console line `Tiled step at sigma ...` shows the real values.
 - **Prompt cache.** ComfyUI caches the prompt's attention keys and values for a whole sampling run, keyed on the canvas shape. All tiles of a step have the same shape, so they share one cache entry. If something looks wrong, put ComfyUI's **Qwen Image 2.1 Cache** node with `device = off` after the model loader to rule the cache out.
 - **Edits** (reference images through `TextEncodeQwenImage21`) give every tile every reference whole. Not tried yet.
+- **Alpha channel.** The Qwen-Image-2.1 VAE decodes to RGBA, so saved PNGs have an alpha channel. In the test runs it was 245 to 255 (almost but not quite opaque) everywhere, with or without tiling. Flatten or drop the alpha channel if a viewer shows the image as slightly see-through.
 
 ### Qwen workflows
 
@@ -143,7 +144,7 @@ Both use a `KSampler` with `lcm` / `simple` and cfg 1 per stage, and one **Tiled
 | 3 (400 MP file) | 2x to 8192 x 8192 (67.1 MP) | 3 steps, denoise 0.375 | `0.545` to `0.222` | 5 x 5 |
 | 4 (400 MP file) | 2.5x to 20480 x 20480 (419.4 MP) | 2 steps, denoise 0.25 | `0.399`, `0.222` | 13 x 13 |
 
-Stages 2 and up start from **VAE Encode (Tiled)** of the lanczos-enlarged image and use a separate, subject-free tile prompt, as the H3 two-stage workflows do. The denoise values are a first guess: more denoise adds more new detail but can redraw the picture and put new objects into empty areas; less keeps it closer to the enlarged image.
+Stages 2 and up start from **VAE Encode (Tiled)** of the lanczos-enlarged image and use a separate, subject-free tile prompt, as the H3 two-stage workflows do. The denoise values were a first guess and are not yet tuned: more denoise adds more new detail but can redraw the picture and put new objects into empty areas; less keeps it closer to the enlarged image. In the test runs every enlarged stage added fine grain but softened mid-sized structure (see Qwen-Image-2.1 results), and the last stage of the 400 MP file made the image softer than a plain enlargement of the 67 MP stage.
 
 Models: `qwen_image_2.1_turbo_int8_convrot.safetensors` (`diffusion_models`), `qwen3vl_8b_int8_convrot.safetensors` (`text_encoders`, CLIPLoader type `qwen_image`), `qwen_image_2.1_vae_bf16.safetensors` (`vae`), all from [Comfy-Org/Qwen-Image-2.1](https://huggingface.co/Comfy-Org/Qwen-Image-2.1).
 
@@ -159,6 +160,28 @@ Measured on 2026-12-02 and 2026-12-03 on a single RTX 5060 Ti 16 GB, ComfyUI 0.4
 | 400 MP two-stage (`400mpx_clean.json`, 100 MP base x 2, 19968 x 19968) | Passed, no visible seams; peak 15.1 GB VRAM; PNG about 380 MB | 2371 s (about 40 min): stage 1 about 11 min (the three full-canvas steps at 100 MP took 6 min 35 s, including model start-up), stage 2 22 min, the rest is loading, enlarging, VAE and saving | stage 1: 3 x 3; stage 2: 7 x 7 tiles of 4096 px on each of 3 steps; about 9 s per tile |
 
 On a 16 GB card, use a two-stage workflow for 200 MP and above. The full-canvas steps work at 100 MP (stage 1 of the 400 MP run is a one-pass 100 MP render) and fail at 200 MP; sizes in between were not measured. The sample images in the repository root (`800mpx-*.jpg`) are by the original author on unknown hardware.
+
+### Qwen-Image-2.1 results
+
+Measured on 2026-12-04 on a rented RTX 4060 Ti 16 GB (vast.ai), ComfyUI 0.47.0 (commit `46cae1d`) with dynamic VRAM, using the int8 models listed above and the workflows as shipped (prompt and seed in the files). Times are cold runs including model loading. "Difference" is the average per-pixel difference on a 0 to 255 scale. "Fine detail" is the mean absolute Laplacian of the grey image: higher is sharper at the pixel level.
+
+| Run | Result | Time | Tiles |
+| --- | --- | --- | --- |
+| Stage 2 only (16.8 MP, 4 steps, denoise 0.5), tiled | Passed, no visible seams; peak 15.8 GB VRAM | 256 s; 34.4 s per step (3.8 s per tile) | 3 x 3 tiles of 2048 px on each step |
+| Same, untiled (`tile_below_sigma = 0`, 65,536 tokens on the full canvas) | Passed; tiled vs untiled difference 2.4, tiled has about 5 % less fine detail (slightly softer forest texture) | 179 s; 29.5 s per step | none |
+| Same, tiled, with `Qwen Image 2.1 Cache` `device = off` | Pixel-identical to the cached run, so the tiles share the prompt cache correctly | 255 s | 3 x 3 |
+| `qwen_image_2.1_turbo_100mpx_three_stage.json` (10240 x 10240) | Passed, no visible seams (edge strength along tile blend lines within the range of the rest of the image); peak 15.8 GB VRAM; PNG 110 MB | 1043 s (about 17 min); the last stage's steps take 188 s each | stage 2: 3 x 3; stage 3: 7 x 7 tiles on each of 3 steps |
+| `qwen_image_2.1_turbo_400mpx_four_stage.json` (20480 x 20480) | Passed, no visible seams; peak 15.6 GB VRAM; PNG 383 MB | 3765 s (about 63 min): stage 3 about 95 s per step, stage 4 21.5 min (647 s per step), the VAE decode at 20480 x 20480 about 22 min | stage 3: 5 x 5; stage 4: 13 x 13 tiles on each of 2 steps |
+
+Stage 2 denoise sweep (4 steps each, same seed; differences from the lanczos-enlarged base; plain enlargement fine detail 3.83):
+
+| Denoise | Sigmas run | Difference from the enlarged base | Fine detail | Look |
+| --- | --- | --- | --- | --- |
+| 0.4 | `0.666` to `0.181` | 9.7 | 5.16 | Layout unchanged |
+| 0.5 (shipped) | `0.666` to `0.222` | 10.5 | 5.27 | Layout unchanged |
+| 0.6 | `0.800` to `0.285` | 11.9 | 5.16 | Windows move and change shape |
+
+Every enlarged stage adds pixel-level detail but softens mid-sized structure (the outlines of stones in a wall, for example). Measured at half and quarter size, the refined images have less edge contrast than a plain lanczos enlargement of the stage before: at 100 MP, 2.60 vs 3.23 at half size and 4.60 vs 6.72 at quarter size. This happens without tiling too (stage 2 untiled 13.7 vs 17.0 for the plain enlargement at quarter size; tiled 12.0), so it mostly comes from the Turbo model redrawing an enlarged image; lower denoise keeps more of it. At 1:1 the final 400 MP image is visibly softer than a lanczos enlargement of its 67 MP stage. The denoise of the last stages still needs tuning.
 
 ### Option comparisons
 
