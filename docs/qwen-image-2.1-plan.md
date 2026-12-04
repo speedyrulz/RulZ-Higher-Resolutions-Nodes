@@ -1,0 +1,85 @@
+# Plan: Qwen-Image-2.1 Turbo support
+
+Goal: render very large images (100 MP and up) with Qwen-Image-2.1 Turbo in ComfyUI, using this pack's tiled-step node, on a 16 GB card.
+
+Status: plan only. Nothing below has been built or run yet.
+
+## Starting point
+
+- **Model:** `qwen_image_2.1_turbo_*.safetensors` (Comfy-Org/Qwen-Image-2.1), `qwen3vl_8b_*` text encoder (`CLIPLoader`, type `qwen_image`), `qwen_image_2.1_vae_bf16.safetensors`.
+- **Sampling:** `SamplerCustomAdvanced`, `CFGGuider` cfg 1, `KSamplerSelect` `lcm`, `ManualSigmas` `1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0`.
+- **Native size:** about 4 MP (2048 x 2048), per the model card and the official ComfyUI template.
+
+## What ComfyUI's Qwen-Image-2.1 code means for tiling
+
+Read from ComfyUI's source (`comfy/ldm/qwen_image21/model.py`, `comfy/model_base.py`, `comfy/supported_models.py`, `comfy/latent_formats.py`, `comfy_extras/nodes_qwen.py`; checkout of 2026-12-03):
+
+| Fact | Effect on the node |
+| --- | --- |
+| Latent is `[B, 64, H/16, W/16]` (4-D, `spacial_downscale_ratio = 16`) | The node's existing 4-D path and `LATENT_PX = 16` already fit. |
+| One token per latent cell (no 2x2 patching) | A 2048 px Qwen tile is 16,384 tokens, the same as a 4096 px H3 tile. Full canvases cost 4x the tokens of H3 at the same size. |
+| Image positions are centred on the target canvas | Each tile is positioned as a picture of its own, which is the node's default (`tile_positions = tile`). The H3 `full canvas` option does not apply. |
+| Text (and reference) tokens form a prefix whose K/V is cached per sampling run, keyed on prompt and **target shape** | All tiles in one step have the same shape, so they share one cache entry; a run that mixes full-canvas and tiled steps refills it once when it switches. Should work as is; if something looks wrong, `Qwen Image 2.1 Cache` with `device = off` rules the cache out. |
+| Reference images for edits come in as `ref_latents` (a list), not canvas-shaped tensors | The node passes them whole to every tile. Edits are out of scope for the first version (see Later). |
+| `ManualSigmas` sets the schedule directly | The model's resolution-dependent shift does not apply, so the sigma values below are exact at every size. |
+
+## Rendering approach (multi-stage, every enlarged stage fully tiled)
+
+A full-canvas step stops fitting on 16 GB somewhere around 25 MP (estimate from the H3 runs: H3 passed at 97k tokens and failed at 195k; Qwen at 25 MP is about 98k tokens), and composition is likely to suffer well before that. So:
+
+1. **Stage 1, composition:** 2048 x 2048 (4.2 MP), all six steps on the full canvas. The node passes this through untouched (below `active_above_mp`).
+2. **Stage 2:** enlarge 2x (lanczos) to 4096 x 4096 (16.8 MP), VAE encode, sample from sigma `0.8`: `0.8, 0.571429, 0.333333, 0.0` (3 steps). Every step on tiles (`tile_below_sigma = 1.0`): 3 x 3 tiles of 2048 px.
+3. **Stage 3:** enlarge 2.5x to 10240 x 10240 (104.9 MP), VAE encode, sample from sigma `0.571429`: `0.571429, 0.333333, 0.0` (2 steps). 7 x 7 tiles of 2048 px.
+
+For about 400 MP, stage 3 goes 2x to 8192 (67 MP, 5 x 5 tiles) and a stage 4 goes 2.5x to 20480 (419 MP, 13 x 13 tiles) from sigma `0.333333` (1 step).
+
+Tile counts assume `tile_size = 2048`, `min_overlap = 512`. The stage start sigmas are a first guess and the main thing to tune: a higher start adds more new detail but can change the picture and draw new objects in empty areas; a lower start keeps the enlarged picture closer.
+
+Stages 2 and up use a subject-free prompt for the tiles (as the H3 two-stage workflows do), since every tile sees the whole prompt.
+
+## Code changes
+
+1. **Latent scale from the model.** Read `latent_format.spacial_downscale_ratio` from the patched model instead of the hard-coded `LATENT_PX = 16`; fall back to 16 when it is missing. Same value for both models today, but keeps px-based settings correct for any future model.
+2. **Tile size default per model.** `tile_size = 0` means "the model's native size": 4096 for MiniMax H3 Image, 2048 for Qwen-Image-2.1 (detected from the latent format's class name), 4096 otherwise. Existing workflows that store 4096 keep it.
+3. **Lower limits.** Allow `tile_size` down to 512 and `min_overlap` down to 32 px, so smaller-native models can be tiled.
+4. **Generic names in logs and docs.** Log lines read `Tiled step at sigma ...` and `Tile 7/49 ...`. The node gets a generic display name; its class id stays `H3TiledDetailSteps` so saved workflows keep loading.
+5. **MiniMax-only options stay MiniMax-only.** `tile_positions = full canvas` and `reference_images = crop to tile` log a note and fall back to defaults on any non-MiniMax model (as they already do for p-h3-image).
+6. **Tooltips.** `tile_below_sigma` tooltip covers both schedules: on the Turbo manual sigmas, `0.85` tiles the last three steps; set `1.0` in enlarged stages.
+
+## Tests (CPU, no ComfyUI)
+
+- A Qwen-shaped model stub: 4-D latent `[1, 64, H, W]`, `latent_format.spacial_downscale_ratio = 16`, `ref_latents`, `image_slots` and a `prefix_cache` object in the kwargs.
+- Tiles see 2048 px crops, kwargs other than canvas-shaped tensors pass through untouched (`ref_latents`, `image_slots`, `prefix_cache` identical objects), blended output matches the untiled output for a model that acts per cell.
+- `tile_size = 0` picks 2048 for the Qwen stub and 4096 for an H3 stub.
+- Existing H3 and p-h3-image tests unchanged and passing.
+
+## Example workflows
+
+Built from the official `image_qwen_image_2_1_turbo_t2i` template's nodes (UNETLoader, CLIPLoader `qwen_image`, VAELoader, TextEncodeQwenImage21, ManualSigmas, SamplerCustomAdvanced, CFGGuider, RandomNoise, QwenImage21Cache), with `lcm` and the sigmas above:
+
+- `qwen_image_2.1_turbo_100mpx_three_stage.json`: stages 1-3 above.
+- `qwen_image_2.1_turbo_400mpx_four_stage.json`: stages 1-4.
+
+Both use `VAEEncodeTiled` / `VAEDecodeTiled` from stage 2 on. Both are marked untested in the README until run.
+
+## Testing on GPU (only with your go-ahead)
+
+Nothing here runs on a GPU without your explicit permission. Suggested order once you approve:
+
+1. **Seam and quality check at 16.8 MP:** stage 2 tiled vs. the same stage untiled (`tile_below_sigma = 0`; 65k tokens should still fit). Same seed; compare difference and fine detail as in the H3 runs.
+2. **Start-sigma sweep for stage 2:** `0.923`, `0.8`, `0.571`.
+3. **100 MP three-stage run:** time, peak VRAM, seams.
+4. **400 MP four-stage run.**
+5. **Cache check:** one run with `Qwen Image 2.1 Cache` set to `off`; the result should match the cached run.
+
+Results go into the README's Tested results section.
+
+## Later (not in the first version)
+
+- Edits with reference images (each tile carries every reference whole; memory cost of large references).
+- RGBA (transparent) output at large sizes.
+- The 8-step official Turbo schedule (`1.0, 0.978453, 0.95418, 0.926626, 0.89508, 0.845148, 0.704534, 0.414568, 0`, euler) as an alternative stage-1 schedule.
+
+## Open question
+
+The sigma list in use has six steps (seven values), while the Turbo checkpoint is described as 8-step and the official template uses the 8-step list above. Which one should the workflows ship with? The plan assumes the six-step list.
