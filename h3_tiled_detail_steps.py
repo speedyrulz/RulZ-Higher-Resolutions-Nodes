@@ -28,11 +28,22 @@ With the H3 Image six-step schedule (sigmas 1.0, 0.968, 0.888, 0.750, 0.534, 0.2
     tile_below_sigma 0.30 -> only the last step is tiled
     tile_below_sigma 0.60 -> the last two steps are tiled (default)
     tile_below_sigma 0.80 -> the last three steps are tiled
+
+tile_gpus 'all' runs the tiles of each tiled step on two or more GPUs at once. It loads a second copy of the model on
+each extra GPU with ComfyUI's own multi-GPU support (the same copies ComfyUI's MultiGPU CFG Split node makes, so
+ComfyUI's CFG split is on as well). The faster primary GPU takes more tiles than the extra one; each tile always goes
+to the same GPU, and the tiles are blended in the same order as on one GPU. If ComfyUI already sent the positive and
+negative prompt to different GPUs, each GPU runs its own tiles as usual. The default '1' changes nothing.
 """
 
+import heapq
 import logging
 import math
+import os
+import queue
+import threading
 import time
+import uuid
 
 import torch
 
@@ -339,6 +350,176 @@ def tile_conds(c, full_h, full_w, y0, y1, x0, x1, frames=1, full_positions=False
     return out
 
 
+# ---- tile_gpus 'all': the tiles of one step on several GPUs ----
+
+EXTRA_GPU_SPEED = 0.72  # speed of an extra GPU against the primary when ComfyUI has no speeds (5060 Ti vs 4060 Ti, H3)
+
+# Debug only: H3_TILE_GPUS_FORCE=<device index> sends every tile of a split step to that GPU (for example 1 for
+# cuda:1), so the same tiles can be compared on each card. Not for normal use.
+FORCE_ENV = "H3_TILE_GPUS_FORCE"
+
+
+def _to_device(value, device):
+    """value moved to device (a separate function so the CPU tests can fake the devices)."""
+    return value.to(device)
+
+
+def round_preserved(values):
+    """Round each value, keeping the rounded sum equal to the rounded sum (same rule as comfy.multigpu.round_preserved)."""
+    floored = [int(v) for v in values]
+    remainder = round(sum(values)) - sum(floored)
+    order = sorted(range(len(values)), key=lambda i: values[i] - floored[i], reverse=True)
+    for i in order[:remainder]:
+        floored[i] += 1
+    return floored
+
+
+def assign_tiles(n_tiles, speeds):
+    """Device position (index into speeds) for each tile, in tile order.
+
+    Each device gets a share of the tiles in proportion to its speed (comfy.multigpu.load_balance_devices math),
+    and the shares are interleaved: tile i goes to the device furthest behind its share after i tiles (ties go to
+    the earlier device, so the primary). The same grid and speeds always give the same pattern.
+    """
+    total = float(sum(speeds))
+    counts = round_preserved([n_tiles * s / total for s in speeds])
+    taken = [0] * len(speeds)
+    out = []
+    for i in range(n_tiles):
+        best = None
+        for d, want in enumerate(counts):
+            if taken[d] >= want:
+                continue
+            behind = want * (i + 1) - taken[d] * n_tiles  # (share after i + 1 tiles - tiles taken) * n_tiles
+            if best is None or behind > best_behind:
+                best, best_behind = d, behind
+        out.append(best)
+        taken[best] += 1
+    return out
+
+
+def tile_speeds(devices, multigpu_options):
+    """Relative speed of each device for the tile split.
+
+    ComfyUI's multigpu_options (relative_speed per device) are used when they give the devices different speeds.
+    ComfyUI fills them with 1.0 for every device when no speeds were set, so equal speeds count as "not set" and the
+    primary gets 1.0, each extra device EXTRA_GPU_SPEED.
+    """
+    default = [1.0] + [EXTRA_GPU_SPEED] * (len(devices) - 1)
+    if not isinstance(multigpu_options, dict):
+        return default
+    try:
+        speeds = [float(multigpu_options[d]["relative_speed"]) for d in devices]
+    except (KeyError, TypeError, ValueError):
+        return default
+    if len(set(speeds)) < 2 or min(speeds) <= 0:
+        return default
+    return speeds
+
+
+class _SplitCall:
+    """What the calc_cond_batch wrapper hands to the tile code of one model call (via transformer_options).
+
+    A plain object, not a dict, so ComfyUI's merge of transformer_options passes it on as it is.
+    """
+    __slots__ = ("clones", "hooks", "multigpu_options")
+
+    def __init__(self, clones, hooks, multigpu_options):
+        self.clones = clones  # {device: ModelPatcher}, primary first
+        self.hooks = hooks
+        self.multigpu_options = multigpu_options
+
+
+def _move_conds(tile_c, device):
+    """Copy of the tile kwargs with top-level tensors and lists of tensors on device (as core's cond_cat does)."""
+    out = {}
+    for key, value in tile_c.items():
+        if torch.is_tensor(value):
+            value = _to_device(value, device)
+        elif isinstance(value, list) and value and all(torch.is_tensor(v) for v in value):
+            value = [_to_device(v, device) for v in value]
+        out[key] = value
+    return out
+
+
+def _device_transformer_options(model, call, primary, timestep, device):
+    """transformer_options for one extra device, made from the dict this call received on the primary.
+
+    Starting from the received dict keeps whatever an earlier model wrapper put in it. It is copied (nested dicts
+    and lists, as core's merge does), so the primary's dict, which another thread reads, is never changed or cast.
+    The copy's apply_hooks runs as in core's _handle_batch (it patches that copy's weights for the cond's hooks); the
+    options it returns were already merged into the received dict on the primary for the same hooks, so only keys the
+    received dict lacks are taken from it (taking all would list hook wrappers and patches twice).
+    """
+    import comfy.patcher_extension
+    import comfy.samplers
+    primary = primary if isinstance(primary, dict) else {}
+    options = comfy.patcher_extension.merge_nested_dicts({}, primary)
+    hook_options = model.current_patcher.apply_hooks(hooks=call.hooks)
+    for key, value in (hook_options or {}).items():
+        options.setdefault(key, value)
+    for key in ("cond_or_uncond", "uuids"):
+        if key in primary:
+            options[key] = list(primary[key])
+    sigmas = primary.get("sigmas")
+    options["sigmas"] = _to_device(sigmas if torch.is_tensor(sigmas) else timestep, device)
+    if torch.is_tensor(options.get("sample_sigmas")):
+        options["sample_sigmas"] = _to_device(options["sample_sigmas"], device)
+    options["multigpu_thread_device"] = device
+    comfy.samplers.cast_transformer_options(options, device=device)
+    return options
+
+
+def _is_oom(exc, mm):
+    check = getattr(mm, "is_oom", None)
+    if check is not None:
+        try:
+            return bool(check(exc))
+        except Exception:
+            pass
+    types = [getattr(torch.cuda, "OutOfMemoryError", None), getattr(mm, "OOM_EXCEPTION", None)]
+    types = tuple(t for t in types if isinstance(t, type) and t is not Exception)
+    return bool(types) and isinstance(exc, types)
+
+
+def _cleanup_thread():
+    try:
+        import comfy.model_prefetch
+    except ImportError:
+        return
+    cleanup = getattr(comfy.model_prefetch, "cleanup_malloc_graph", None)
+    if cleanup is not None:
+        cleanup()
+
+
+def _copy_ready_event(pred):
+    """On the worker, right after copying a prediction to the primary GPU: an event on the primary's current stream
+    that completes when the copy is done (None for a tensor that is not on a GPU).
+
+    The main thread makes its own stream wait for it (_wait_copy_ready) before blending, so the blend never reads a
+    copy still in flight, and neither side stalls the CPU on the other GPU's running work.
+    """
+    if not pred.is_cuda:
+        return None
+    event = torch.cuda.Event()
+    event.record(torch.cuda.current_stream(pred.device))
+    return event
+
+
+def _wait_copy_ready(event, device):
+    """On the main thread, before blending a tile from another GPU: the primary's current stream waits for its copy."""
+    if event is not None:
+        torch.cuda.current_stream(device).wait_event(event)
+
+
+def _own_payload(tile_c):
+    """tile_c with its own shallow copy of minimax_payload, so two threads never share one payload dict."""
+    payload = tile_c.get("minimax_payload")
+    if isinstance(payload, dict):
+        tile_c["minimax_payload"] = dict(payload)
+    return tile_c
+
+
 class H3TiledDetailSteps:
     @classmethod
     def INPUT_TYPES(cls):
@@ -359,6 +540,8 @@ class H3TiledDetailSteps:
                                                              "tooltip": "MiniMax H3 Image only. Where each tile sits for the model's position encoding. 'full canvas' gives every tile the positions it has in the whole picture; 'tile' is the original behaviour, each tile positioned as a picture of its own."}),
                 "reference_images": (["whole", "crop to tile"], {"default": "whole",
                                                                  "tooltip": "MiniMax H3 Image only. What each tile sees of a reference image. 'crop to tile' gives it only the matching part of the reference latents whose aspect ratio matches the canvas (within 2 %); the text encoder's view of each picture stays whole. 'whole' is the original behaviour, every tile gets every reference whole."}),
+                "tile_gpus": (["1", "all"], {"default": "1",
+                                             "tooltip": "'all' runs the tiles of each tiled step on every GPU ComfyUI can see at the same time, so it needs two or more GPUs. It loads a second copy of the model on each extra GPU (more RAM and VRAM, and a slower first run), and it also turns on ComfyUI's own CFG split. '1' runs every tile on one GPU, as before."}),
             },
         }
 
@@ -366,10 +549,12 @@ class H3TiledDetailSteps:
     FUNCTION = "patch"
     CATEGORY = "model/patch"
     DESCRIPTION = ("Runs the late, low-noise sampling steps of MiniMax H3 Image, p-h3-image and Qwen-Image-2.1 on "
-                   "overlapping tiles and blends them back into one latent each step.")
+                   "overlapping tiles and blends them back into one latent each step.\n\n"
+                   "tile_gpus 'all' shares the tiles of each step between two or more GPUs, with a copy of the model "
+                   "on each extra GPU; the result is blended in the same order as on one GPU.")
 
     def patch(self, model, tile_below_sigma, tile_size, min_overlap, active_above_mp=0.0,
-              tile_positions="tile", reference_images="whole"):
+              tile_positions="tile", reference_images="whole", tile_gpus="1"):
         family, latent_px = model_profile(model)
         full_positions = tile_positions == "full canvas"
         crop_refs = reference_images == "crop to tile"
@@ -385,6 +570,58 @@ class H3TiledDetailSteps:
         minimax_options = family != "qwen_image21"  # unknown models keep the old behaviour
 
         previous = model.model_options.get("model_function_wrapper")
+
+        # tile_gpus 'all': per-patched-model state, guarded by its lock
+        split_key = "h3_tiled_detail_split_" + uuid.uuid4().hex if tile_gpus == "all" else None
+        split_state = {"lock": threading.Lock(), "pool": None, "disabled": set(), "warned": set(), "device_locks": {}}
+
+        def device_lock(device):
+            # held by our worker while it runs a model copy. Limit: core's own pool thread does not take it, so if a
+            # later calc_cond_batch wrapper turns one cond into two after ours ran, core can still run the second cond
+            # on that copy at the same time as our worker; the lock only keeps two of OUR workers off one copy.
+            with split_state["lock"]:
+                return split_state["device_locks"].setdefault(device, threading.Lock())
+
+        def warn_once(key, message, *args):
+            # once per sampling run (the set is cleared when a new run starts)
+            with split_state["lock"]:
+                if key in split_state["warned"]:
+                    return
+                split_state["warned"].add(key)
+            logging.warning(message, *args)
+
+        def calc_cond_batch_wrapper(executor, model_, conds, x_in, timestep, model_options):
+            """Hands the multi-GPU model copies to the tile code of this call when the call carries the whole step.
+
+            Runs on the sampler thread; the model call itself may run on one of ComfyUI's pool threads, so the hand-off
+            goes through a copy of model_options["transformer_options"], which core merges into each call's own.
+            """
+            clones = model_options.get("multigpu_clones")
+            if not isinstance(clones, dict) or len(clones) < 2:
+                return executor(model_, conds, x_in, timestep, model_options)
+            pool = model_options.get("multigpu_thread_pool")
+            with split_state["lock"]:
+                if pool is not split_state["pool"]:
+                    # ComfyUI makes a new thread pool for every sampling run: a GPU dropped after running out of
+                    # memory, and the one-time warnings, start fresh in each run
+                    split_state["pool"] = pool
+                    split_state["disabled"].clear()
+                    split_state["warned"].clear()
+            entries = [cd for cl in conds if cl is not None for cd in cl]
+            if len(entries) != 1:
+                # two or more conds: core already gives them to different GPUs, each runs its tiles as usual
+                return executor(model_, conds, x_in, timestep, model_options)
+            cond = entries[0]
+            if not isinstance(cond, dict) or "default" in cond or "gligen" in cond:
+                return executor(model_, conds, x_in, timestep, model_options)
+            if cond.get("control") is not None:
+                warn_once("control", "Tiled detail: tile_gpus 'all' keeps the tiles on one GPU when a ControlNet is used")
+                return executor(model_, conds, x_in, timestep, model_options)
+            new_options = dict(model_options)
+            options = dict(model_options.get("transformer_options") or {})
+            options[split_key] = _SplitCall(clones, cond.get("hooks"), model_options.get("multigpu_options"))
+            new_options["transformer_options"] = options
+            return executor(model_, conds, x_in, timestep, new_options)
 
         def wrapper(apply_model, args):
             def tiled_apply(x, t, **c):
@@ -416,12 +653,15 @@ class H3TiledDetailSteps:
                              sigma, len(xs), len(ys), tw * latent_px, th * latent_px)
 
                 seen = set()
+                seen_lock = threading.Lock()
 
                 def note(key, message, *args):
                     # each message once per model call, not once per tile
-                    if key not in seen:
+                    with seen_lock:
+                        if key in seen:
+                            return
                         seen.add(key)
-                        (logging.warning if key in ("import", "text", "cond") else logging.info)(message, *args)
+                    (logging.warning if key in ("import", "text", "cond") else logging.info)(message, *args)
 
                 if packed is not None and (full_positions or crop_refs):
                     note("packed", "H3 tiled detail: tile_positions 'full canvas' and reference_images 'crop to tile' "
@@ -432,73 +672,92 @@ class H3TiledDetailSteps:
                 options = minimax_options and x.ndim == 5 and (full_positions or crop_refs)
                 frames = int(x.shape[2]) if x.ndim == 5 else 1
                 n_tiles = len(xs) * len(ys)
+                tiles = [(iy, ix, y0, x0) for iy, y0 in enumerate(ys) for ix, x0 in enumerate(xs)]
+                streams = unpack_streams(x, packed) if packed is not None else None
+                acc = {}  # blend buffers, made from the first prediction
+
+                def tile_input(y0, x0):
+                    """(model input, kwargs, packed stream shapes or None) of the tile at (y0, x0)."""
+                    y1, x1 = y0 + th, x0 + tw
+                    if packed is not None:
+                        tile_c = tile_conds(c, full_h, full_w, y0, y1, x0, x1)
+                        tile_shapes = [torch.Size(list(packed[0][:3]) + [th, tw])] + [torch.Size(s) for s in packed[1:]]
+                        tile_c["latent_shapes"] = tile_shapes
+                        return pack_streams([streams[0][..., y0:y1, x0:x1]] + streams[1:]), tile_c, tile_shapes
+                    if options:
+                        tile_c = tile_conds(c, full_h, full_w, y0, y1, x0, x1, frames, full_positions, crop_refs, note)
+                    else:
+                        tile_c = tile_conds(c, full_h, full_w, y0, y1, x0, x1)
+                    return x[..., y0:y1, x0:x1], tile_c, None
+
+                def blend(iy, ix, y0, x0, pred, tile_shapes):
+                    """Adds one tile's prediction to the canvas. Tiles must arrive in tile order."""
+                    y1, x1 = y0 + th, x0 + tw
+                    if packed is not None:
+                        parts = unpack_streams(pred, tile_shapes)
+                        if not acc:
+                            acc["out"] = torch.zeros(tuple(streams[0].shape), device=pred.device, dtype=pred.dtype)
+                            acc["total"] = torch.zeros((full_h, full_w), device=pred.device, dtype=pred.dtype)
+                            acc["wy"] = axis_weights(ys, th, pred.device, pred.dtype)
+                            acc["wx"] = axis_weights(xs, tw, pred.device, pred.dtype)
+                            acc["others"] = [torch.zeros_like(p) for p in parts[1:]]  # running sum of the other streams
+                        weight = acc["wy"][iy][:, None] * acc["wx"][ix][None, :]
+                        acc["out"][..., y0:y1, x0:x1] += parts[0] * weight
+                        acc["total"][y0:y1, x0:x1] += weight
+                        for a, p in zip(acc["others"], parts[1:]):
+                            a += p
+                    else:
+                        if not acc:
+                            acc["out"] = torch.zeros(tuple(x.shape), device=pred.device, dtype=pred.dtype)
+                            acc["total"] = torch.zeros((full_h, full_w), device=pred.device, dtype=pred.dtype)
+                            acc["wy"] = axis_weights(ys, th, pred.device, pred.dtype)
+                            acc["wx"] = axis_weights(xs, tw, pred.device, pred.dtype)
+                        weight = acc["wy"][iy][:, None] * acc["wx"][ix][None, :]
+                        acc["out"][..., y0:y1, x0:x1] += pred * weight
+                        acc["total"][y0:y1, x0:x1] += weight
+
                 progress = start_step_progress(c, sigma, n_tiles)
-                done = 0
                 started = time.perf_counter()
-                tile_started = started
-                out = None
-                total = None
-                wy = wx = None
-                if packed is not None:
-                    streams = unpack_streams(x, packed)
-                    others = None  # running sum of every stream after the video
-                for iy, y0 in enumerate(ys):
-                    for ix, x0 in enumerate(xs):
-                        y1, x1 = y0 + th, x0 + tw
-                        if packed is not None:
-                            tile_c = tile_conds(c, full_h, full_w, y0, y1, x0, x1)
-                            tile_shapes = [torch.Size(list(packed[0][:3]) + [th, tw])] + [torch.Size(s) for s in packed[1:]]
-                            tile_c["latent_shapes"] = tile_shapes
-                            tile_x = pack_streams([streams[0][..., y0:y1, x0:x1]] + streams[1:])
-                            pred = apply_model(tile_x, t, **tile_c)
-                            del tile_x
-                            parts = unpack_streams(pred, tile_shapes)
-                            if out is None:
-                                out = torch.zeros(tuple(streams[0].shape), device=pred.device, dtype=pred.dtype)
-                                total = torch.zeros((full_h, full_w), device=pred.device, dtype=pred.dtype)
-                                wy = axis_weights(ys, th, pred.device, pred.dtype)
-                                wx = axis_weights(xs, tw, pred.device, pred.dtype)
-                                others = [torch.zeros_like(p) for p in parts[1:]]
-                            weight = wy[iy][:, None] * wx[ix][None, :]
-                            out[..., y0:y1, x0:x1] += parts[0] * weight
-                            total[y0:y1, x0:x1] += weight
-                            for acc, p in zip(others, parts[1:]):
-                                acc += p
-                            del parts
-                        else:
-                            if options:
-                                tile_c = tile_conds(c, full_h, full_w, y0, y1, x0, x1, frames, full_positions, crop_refs, note)
-                            else:
-                                tile_c = tile_conds(c, full_h, full_w, y0, y1, x0, x1)
-                            pred = apply_model(x[..., y0:y1, x0:x1], t, **tile_c)
-                            if out is None:
-                                out = torch.zeros(tuple(x.shape), device=pred.device, dtype=pred.dtype)
-                                total = torch.zeros((full_h, full_w), device=pred.device, dtype=pred.dtype)
-                                wy = axis_weights(ys, th, pred.device, pred.dtype)
-                                wx = axis_weights(xs, tw, pred.device, pred.dtype)
-                            weight = wy[iy][:, None] * wx[ix][None, :]
-                            out[..., y0:y1, x0:x1] += pred * weight
-                            total[y0:y1, x0:x1] += weight
+                clock = {"done": 0, "tile_started": started}
+
+                def tile_done(seconds=None, device=None):
+                    """Log line and progress bar for one blended tile (main thread only)."""
+                    clock["done"] += 1
+                    done = clock["done"]
+                    now = time.perf_counter()
+                    line = "Tile %d/%d at sigma %.3f: %.1f s" % (
+                        done, n_tiles, sigma, now - clock["tile_started"] if seconds is None else seconds)
+                    if device is not None:
+                        line += " on %s" % device
+                    if done < n_tiles:
+                        line += ", about %s left in this step" % format_duration(
+                            (now - started) / done * (n_tiles - done))
+                    logging.info(line)
+                    clock["tile_started"] = now
+                    if progress is not None:
+                        # may raise ComfyUI's interrupt exception (Cancel); let it propagate
+                        progress[0].update_absolute(progress[1] * n_tiles + done, progress[2] * n_tiles)
+
+                plan = split_plan(c, n_tiles, apply_model) if split_key is not None else None
+                if plan is None:
+                    for iy, ix, y0, x0 in tiles:
+                        tile_x, tile_c, tile_shapes = tile_input(y0, x0)
+                        pred = apply_model(tile_x, t, **tile_c)
+                        del tile_x
+                        blend(iy, ix, y0, x0, pred, tile_shapes)
                         if pred.is_cuda:
                             # wait for this tile's GPU work, so its time and the bar are not ahead of it
                             torch.cuda.synchronize(pred.device)
                         del pred
-                        done += 1
-                        now = time.perf_counter()
-                        line = "Tile %d/%d at sigma %.3f: %.1f s" % (done, n_tiles, sigma, now - tile_started)
-                        if done < n_tiles:
-                            line += ", about %s left in this step" % format_duration(
-                                (now - started) / done * (n_tiles - done))
-                        logging.info(line)
-                        tile_started = now
-                        if progress is not None:
-                            # may raise ComfyUI's interrupt exception (Cancel); let it propagate
-                            progress[0].update_absolute(progress[1] * n_tiles + done, progress[2] * n_tiles)
+                        tile_done()
+                else:
+                    run_split(plan, apply_model, x, t, c, sigma, tiles, tile_input, blend, tile_done)
+                out, total = acc["out"], acc["total"]
                 if packed is not None:
                     # video: the blend; audio and any other stream: plain mean over the tiles
                     # in place, so packing makes the only extra full-size copy
                     out.div_(total)
-                    return pack_streams([out] + [acc.div_(n_tiles) for acc in others])
+                    return pack_streams([out] + [a.div_(n_tiles) for a in acc["others"]])
                 return out / total
 
             # the earlier wrapper stays outermost: it sees the full canvas as it would without this node
@@ -506,9 +765,256 @@ class H3TiledDetailSteps:
                 return previous(tiled_apply, args)
             return tiled_apply(args["input"], args["timestep"], **args["c"])
 
+        def split_plan(c, n_tiles, apply_model):
+            """(call, devices, assignment) when this call's tiles are shared between GPUs, else None."""
+            options = c.get("transformer_options")
+            call = options.get(split_key) if isinstance(options, dict) else None
+            if not isinstance(call, _SplitCall):
+                return None  # no copies, or core gave the conds to different GPUs
+            devices = list(call.clones)
+            home = devices[0]
+            if options.get("multigpu_thread_device", home) != home:
+                return None
+            # a node after this one that set its own model_function_wrapper and chains ours hands us its wrapped
+            # function; the extra GPU would call the copy's plain apply_model and skip that wrapper, so stay on one GPU
+            home_model = getattr(call.clones[home], "model", None)
+            if home_model is None or apply_model != getattr(home_model, "apply_model", None):
+                warn_once("wrapped", "Tiled detail: tile_gpus 'all' keeps the tiles on one GPU: a later node wraps the "
+                                     "model call, and its wrapper would not run on the other GPUs")
+                return None
+            with split_state["lock"]:
+                usable = [home] + [d for d in devices[1:] if d not in split_state["disabled"]]
+            forced = os.environ.get(FORCE_ENV, "").strip()
+            if forced:
+                match = [d for d in usable if str(getattr(d, "index", None)) == forced]
+                if match:
+                    assignment = [usable.index(match[0])] * n_tiles
+                    warn_once("force", "Tiled detail: %s=%s: every tile of a split step runs on %s (debug)",
+                              FORCE_ENV, forced, match[0])
+                    return call, usable, assignment
+                warn_once("force-missing", "Tiled detail: %s=%s matches no GPU in use (%s); ignored",
+                          FORCE_ENV, forced, ", ".join(str(d) for d in usable))
+            if len(usable) < 2:
+                return None
+            assignment = assign_tiles(n_tiles, tile_speeds(usable, call.multigpu_options))
+            if all(a == 0 for a in assignment):
+                return None
+            return call, usable, assignment
+
+        def run_split(plan, apply_model, x, t, c, sigma, tiles, tile_input, blend, tile_done):
+            """Runs the tiles on several GPUs and blends them in tile order on this thread.
+
+            Tiles of the primary GPU run here; each extra GPU gets one worker thread for this call. Predictions are
+            blended as soon as every earlier tile is back. No GPU starts a tile more than `window` tiles ahead of the
+            next tile to blend, so at most about `window` predictions wait on the primary GPU at any time.
+            """
+            import comfy.model_management as mm
+            call, devices, assignment = plan
+            home = devices[0]
+            n_tiles = len(tiles)
+            # 2 tiles per GPU: each GPU can have one tile running and one finished tile waiting for its turn, which
+            # covers the gaps of the interleaved assignment (a GPU's next tile is at most 3 places on for 1 : 0.72)
+            window = 2 * len(devices)
+            logging.info("Tiled step at sigma %.3f: tiles per GPU: %s", sigma, ", ".join(
+                "%s %d" % (d, sum(1 for a in assignment if a == k)) for k, d in enumerate(devices)))
+            home_todo = [i for i, a in enumerate(assignment) if a == 0]  # a heap: lowest tile first
+            per_device = {d: [i for i, a in enumerate(assignment) if a == k] for k, d in enumerate(devices) if k > 0}
+            results = queue.Queue()
+            stop = threading.Event()
+            turn = threading.Condition()
+            blended = [0]  # next tile to blend, as the workers see it (guarded by `turn`)
+            primary_options = c.get("transformer_options")  # as this call received it, after any earlier wrapper
+
+            def wait_turn(i):
+                """Blocks until tile i is inside the window. False when the step stops or is cancelled."""
+                with turn:
+                    while i >= blended[0] + window:
+                        if stop.is_set() or mm.processing_interrupted():
+                            return False
+                        turn.wait(0.1)  # woken by every blend; the timeout only rechecks Cancel
+                return not (stop.is_set() or mm.processing_interrupted())
+
+            def worker(device, indices):
+                # mirrors core's MultiGPUThreadPool._worker_loop and _handle_batch for this device
+                try:
+                    with torch.no_grad():
+                        try:
+                            mm.set_torch_device(device)
+                            model = call.clones[device].model
+                            lock = device_lock(device)
+                            with lock:  # apply_hooks patches this copy's weights: never while another worker runs it
+                                dev_options = _device_transformer_options(model, call, primary_options, t, device)
+                            t_dev = _to_device(t, device)
+                        except Exception as e:
+                            # out of memory before the first tile: the same fallback as during a tile
+                            results.put(("oom", device, list(indices)) if _is_oom(e, mm)
+                                        else ("error", device, None, e, "extra"))
+                            return
+                        for pos, i in enumerate(indices):
+                            if not wait_turn(i):
+                                results.put(("stopped", device))
+                                return
+                            started = time.perf_counter()
+                            phase = "input"  # building the tile input reads (and for p-h3-image allocates on) the primary
+                            try:
+                                tile_x, tile_c, tile_shapes = tile_input(tiles[i][2], tiles[i][3])
+                                _own_payload(tile_c)
+                                phase = "extra"
+                                tile_c = _move_conds(tile_c, device)
+                                tile_c["transformer_options"] = dev_options
+                                with lock:
+                                    pred_dev = model.apply_model(_to_device(tile_x, device), t_dev, **tile_c)
+                                del tile_x, tile_c
+                                if pred_dev.is_cuda:
+                                    torch.cuda.synchronize(pred_dev.device)  # the tile's time is this GPU's own work
+                                phase = "copy"  # the copy allocates on the primary
+                                pred = _to_device(pred_dev, home)
+                                ready = _copy_ready_event(pred)
+                                del pred_dev
+                            except Exception as e:
+                                if phase == "extra" and _is_oom(e, mm):
+                                    results.put(("oom", device, indices[pos:]))
+                                else:
+                                    results.put(("error", device, i, e, phase))
+                                return
+                            results.put(("tile", device, i, pred, tile_shapes, time.perf_counter() - started, ready))
+                            del pred, ready
+                    results.put(("done", device))
+                except BaseException as e:  # InterruptProcessingException is a BaseException
+                    results.put(("error", device, None, e, "extra"))
+                finally:
+                    _cleanup_thread()
+
+            def raise_interrupt():
+                mm.throw_exception_if_processing_interrupted()
+                raise mm.InterruptProcessingException()
+
+            pending = {}  # tile index -> (prediction on the primary GPU, stream shapes, seconds, device, copy event)
+            live = set()
+
+            def handle(message):
+                kind, device = message[0], message[1]
+                if kind == "tile":
+                    _, _, i, pred, tile_shapes, seconds, ready = message
+                    pending[i] = (pred, tile_shapes, seconds, device, ready)
+                    return
+                live.discard(device)
+                if kind == "oom":
+                    rest = message[2]
+                    with split_state["lock"]:
+                        split_state["disabled"].add(device)
+                    warn_once("oom:%s" % device, "Tiled detail: out of memory on %s; its %d remaining tile(s) of this "
+                              "step run on %s, and %s takes no more tiles in this run", device, len(rest), home, device)
+                    for i in rest:
+                        heapq.heappush(home_todo, i)
+                elif kind == "stopped":
+                    if not stop.is_set():
+                        stop.set()
+                        raise_interrupt()
+                elif kind == "error":
+                    stop.set()
+                    _, _, i, exc, phase = message
+                    if not isinstance(exc, Exception):
+                        raise exc  # Cancel and other BaseExceptions as they are
+                    where = "tile %d/%d" % (i + 1, n_tiles) if i is not None else "setup"
+                    if phase == "extra":
+                        raise RuntimeError("Tiled detail: %s on %s failed: %s: %s"
+                                           % (where, device, type(exc).__name__, exc)) from exc
+                    doing = "building its input" if phase == "input" else "copying its result back"
+                    raise RuntimeError("Tiled detail: %s of %s failed on the primary GPU %s while %s: %s: %s"
+                                       % (where, device, home, doing, type(exc).__name__, exc)) from exc
+
+            threads = []
+            try:
+                for device, indices in per_device.items():
+                    if indices:
+                        thread = threading.Thread(target=worker, args=(device, indices), daemon=True,
+                                                  name="H3TiledDetail %s" % device)
+                        live.add(device)
+                        threads.append(thread)
+                        thread.start()
+                next_blend = 0
+                while next_blend < n_tiles:
+                    while True:  # every result that is already back
+                        try:
+                            handle(results.get_nowait())
+                        except queue.Empty:
+                            break
+                    if next_blend in pending:
+                        while next_blend in pending:
+                            pred, tile_shapes, seconds, device, ready = pending.pop(next_blend)
+                            _wait_copy_ready(ready, home)
+                            iy, ix, y0, x0 = tiles[next_blend]
+                            blend(iy, ix, y0, x0, pred, tile_shapes)
+                            del pred, ready
+                            next_blend += 1
+                            tile_done(seconds, device)
+                        with turn:
+                            blended[0] = next_blend
+                            turn.notify_all()
+                    if next_blend >= n_tiles:
+                        break
+                    if mm.processing_interrupted():
+                        stop.set()
+                        raise_interrupt()
+                    if home_todo and home_todo[0] < next_blend + window:
+                        i = heapq.heappop(home_todo)
+                        started = time.perf_counter()
+                        tile_x, tile_c, tile_shapes = tile_input(tiles[i][2], tiles[i][3])
+                        pred = apply_model(tile_x, t, **_own_payload(tile_c))
+                        del tile_x, tile_c
+                        if pred.is_cuda:
+                            torch.cuda.synchronize(pred.device)
+                        pending[i] = (pred, tile_shapes, time.perf_counter() - started, home, None)
+                        del pred
+                    elif live:
+                        handle(results.get())
+                    else:
+                        raise RuntimeError("Tiled detail: tile %d/%d never came back from a GPU" % (next_blend + 1, n_tiles))
+            finally:
+                stop.set()
+                with turn:
+                    turn.notify_all()
+                for thread in threads:
+                    thread.join()
+
         patched = model.clone()
         patched.set_model_unet_function_wrapper(wrapper)
+        if split_key is not None:
+            patched = prepare_tile_gpus(patched, split_key, calc_cond_batch_wrapper)
         return (patched,)
+
+
+def prepare_tile_gpus(patched, key, calc_cond_batch_wrapper):
+    """The patched model with a copy on every extra GPU for tile_gpus 'all', or `patched` unchanged on any failure.
+
+    The tile wrapper is already set on `patched`. The calc_cond_batch wrapper goes on next, then
+    create_multigpu_deepclones clones `patched`, so the returned main patcher and its copies (match_multigpu_clones
+    clones the main patcher onto each copy's model) all carry both wrappers. The sampler matches the copies to the
+    main patcher again before each run.
+    """
+    try:
+        import comfy.model_management
+        import comfy.multigpu
+        import comfy.patcher_extension
+        devices = comfy.model_management.get_all_torch_devices()
+        if len(devices) < 2:
+            raise RuntimeError("ComfyUI sees %d GPU" % len(devices))
+        patched.add_wrapper_with_key(comfy.patcher_extension.WrappersMP.CALC_COND_BATCH, key, calc_cond_batch_wrapper)
+        try:
+            out = comfy.multigpu.create_multigpu_deepclones(patched, max_gpus=len(devices), reuse_loaded=True)
+            copies = out.get_additional_models_with_key("multigpu")
+            if not copies:
+                raise RuntimeError("no model copy was made on another GPU")
+        except BaseException:
+            patched.remove_wrappers_with_key(comfy.patcher_extension.WrappersMP.CALC_COND_BATCH, key)
+            raise
+    except Exception as e:
+        logging.warning("Tiled detail: tile_gpus 'all' is not available (%s: %s); the tiles run on one GPU",
+                        type(e).__name__, e)
+        return patched
+    logging.info("Tiled detail: tile_gpus 'all': model copies on %s", ", ".join(str(m.load_device) for m in copies))
+    return out
 
 
 def add_audio_part(latent_format, samples):

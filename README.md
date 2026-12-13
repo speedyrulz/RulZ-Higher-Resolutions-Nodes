@@ -95,6 +95,20 @@ Inputs for **Tiled Detail Steps** (`H3TiledDetailSteps`):
 | `active_above_mp` | `FLOAT` (optional) | `0` (automatic) | `0.0` to `1000.0` (`0.5`) | Canvases at or below this many megapixels run normally with no tiling, so the node can remain in the workflow at every size. `0` uses 1.5 tiles' area: about 25 MP with 4096 px tiles (the old default was `24`), about 6.3 MP with 2048 px tiles. |
 | `tile_positions` | combo (optional) | `tile` | `tile`, `full canvas` | MiniMax H3 Image only; on other models the node logs a note and uses `tile`. `tile` (the original behaviour) positions each tile for the model as a picture of its own. `full canvas` gives each tile the positions it has in the whole picture. The model spreads its positions over the whole picture, so with `full canvas` a tile's tokens sit closer together than the model's usual spacing (about 1.5x at 36 MP, 3.5x at 200 MP, 5x at 400 MP), the same spacing the full-canvas steps already use. Tested: slightly softer at 36 MP and clearly worse at 200 MP (see Option comparisons), so leave it at `tile`. |
 | `reference_images` | combo (optional) | `whole` | `whole`, `crop to tile` | MiniMax H3 Image only; on other models the node logs a note and uses `whole`. For edits with reference images (`MiniMaxH3ImageConditioning` with `images`). `whole` (the original behaviour) gives every tile every reference image whole. `crop to tile` gives each tile only the matching part of each reference latent (the reference picture as the model sees it in pixels) whose aspect ratio matches the canvas within 2 %; other references stay whole. The text encoder has already seen each picture whole, and that part cannot be cropped per tile. Tested at 36 MP: almost no difference from `whole` (see Option comparisons). |
+| `tile_gpus` | combo (optional) | `1` | `1`, `all` | `1` (the original behaviour) runs every tile on one GPU. `all` shares the tiles of each tiled step between every GPU ComfyUI can see (see Two GPUs below). Not yet tested on a GPU. |
+
+### Two GPUs (`tile_gpus = all`)
+
+With `tile_gpus = all`, the node loads a second copy of the model on each extra GPU (the same way ComfyUI's own **MultiGPU CFG Split** node does) and, during each tiled step, runs some tiles there while the main GPU runs the rest. The full-canvas steps stay on the main GPU. The tiles are still blended in the same order on the main GPU, so there are no extra seams from the split itself.
+
+- ComfyUI must see both GPUs: do not start it with `--cuda-device` limited to one card. The main GPU is the one ComfyUI uses by default.
+- Each extra GPU needs room for its own copy of the model (about 20 GB for MiniMax H3, loaded with dynamic VRAM) and enough RAM for both copies.
+- Tiles are split by speed and in a fixed pattern, so the same seed gives the same image every time. By default an extra GPU gets tiles as if it were 0.72 times as fast as the main one (measured on an RTX 4060 Ti next to an RTX 5060 Ti: 12.9 s against 9.3 s per 4096 px tile).
+- GPUs compute slightly differently: the same seed rendered entirely on another GPU can give a different picture. In this mode only the late, low-noise tiled steps use the extra GPU, so differences are limited to fine detail.
+- It works with one cond (for example `BasicGuider`). With two or more conds (for example `CFGGuider` with a negative prompt), ComfyUI's own CFG split already puts the conds on different GPUs, and the tiles are not split further.
+- A step stays on one GPU, with a warning, when a ControlNet is used or when a later node wraps the model call.
+- If an extra GPU runs out of memory, its remaining tiles run on the main GPU and that GPU is not used again for the rest of the run.
+- If ComfyUI sees only one GPU, or the model's loader does not support model copies, the node logs a warning and uses one GPU.
 
 ## p-h3-image
 

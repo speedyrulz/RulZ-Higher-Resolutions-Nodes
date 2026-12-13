@@ -450,9 +450,11 @@ def test_defaults_unchanged(h3, fake_minimax):
 
 def test_input_types_optional_after_active_above_mp(h3):
     inputs = h3.H3TiledDetailSteps.INPUT_TYPES()
-    assert list(inputs["optional"]) == ["active_above_mp", "tile_positions", "reference_images"]
+    assert list(inputs["optional"]) == ["active_above_mp", "tile_positions", "reference_images", "tile_gpus"]
     assert inputs["optional"]["tile_positions"][1]["default"] == "tile"
     assert inputs["optional"]["reference_images"][1]["default"] == "whole"
+    assert inputs["optional"]["tile_gpus"][0] == ["1", "all"]
+    assert inputs["optional"]["tile_gpus"][1]["default"] == "1"
 
 
 @pytest.mark.parametrize("hw", [(14, 21), (16, 16), (15, 10)])
@@ -1021,3 +1023,799 @@ def test_qwen_steps_above_threshold_run_whole(h3):
     model = Recorder()
     call(format_wrapper(h3, QwenImage21(), sigma_below=0.8), model, x, sigma=0.857)
     assert len(model.calls) == 1 and model.calls[0][0] is x
+
+
+# ---- tile_gpus 'all': tiles of one step on several GPUs (F4) ----
+# Two fake "GPUs": the devices are torch.device("cuda", 0 / 1) objects, but every tensor stays on the CPU
+# (_to_device is replaced by a function that records the target and returns the tensor unchanged).
+import threading
+
+DEV0, DEV1 = torch.device("cuda", 0), torch.device("cuda", 1)
+
+
+class FakeInterrupt(BaseException):
+    pass
+
+
+class FakeOOM(RuntimeError):
+    pass
+
+
+def _merge_nested_dicts(dict1, dict2, copy_dict1=True):
+    # comfy.patcher_extension.merge_nested_dicts / copy_nested_dicts (ComfyUI 0.48.0)
+    def copy_nested(d):
+        new = d.copy()
+        for k, v in d.items():
+            if isinstance(v, dict):
+                new[k] = copy_nested(v)
+            elif isinstance(v, list):
+                new[k] = v.copy()
+        return new
+    merged = copy_nested(dict1) if copy_dict1 else dict1
+    for k, v in dict2.items():
+        if isinstance(v, dict):
+            merged[k] = _merge_nested_dicts(merged.setdefault(k, {}), v)
+        elif isinstance(v, list):
+            merged.setdefault(k, []).extend(v)
+        else:
+            merged[k] = v
+    return merged
+
+
+class ExtraModel:
+    """The model of the copy on DEV1; records each call with the thread it ran on."""
+
+    def __init__(self, gpu, fn):
+        self.gpu = gpu
+        self.fn = fn
+        self.calls = []
+        self.current_patcher = self
+
+    def apply_hooks(self, hooks=None):
+        return {"from_hooks": hooks}
+
+    def apply_model(self, x, t, **c):
+        self.calls.append({"x": x, "t": t, "c": c, "thread": threading.current_thread().name,
+                           "grad": torch.is_grad_enabled()})
+        return self.fn(x, len(self.calls))
+
+
+class ExtraPatcher:
+    def __init__(self, gpu, device):
+        self.gpu = gpu
+        self.load_device = device
+        self.model = ExtraModel(gpu, gpu.extra_fn)
+
+
+class GpuPatcher(FakePatcher):
+    def __init__(self, model_options=None, fmt=None):
+        super().__init__(model_options)
+        self.fmt = fmt
+        self.wrappers = {}
+        self.additional = {}
+
+    def clone(self):
+        n = GpuPatcher(dict(self.model_options), self.fmt)
+        n.wrappers = {k: {k1: list(w) for k1, w in v.items()} for k, v in self.wrappers.items()}
+        n.additional = {k: list(v) for k, v in self.additional.items()}
+        return n
+
+    def get_model_object(self, name):
+        if self.fmt is None:
+            raise AttributeError(name)
+        return self.fmt
+
+    def add_wrapper_with_key(self, kind, key, fn):
+        self.wrappers.setdefault(kind, {}).setdefault(key, []).append(fn)
+
+    def remove_wrappers_with_key(self, kind, key):
+        self.wrappers.get(kind, {}).pop(key, None)
+
+    def get_additional_models_with_key(self, key):
+        return self.additional.get(key, [])
+
+    def calc_wrappers(self):
+        return [w for ws in self.wrappers.get("calc_cond_batch", {}).values() for w in ws]
+
+
+@pytest.fixture
+def gpus(monkeypatch, fake_comfy):
+    """Fake comfy.model_management, comfy.multigpu, comfy.patcher_extension, comfy.samplers, comfy.model_prefetch."""
+    comfy = sys.modules["comfy"]
+    state = types.SimpleNamespace(devices=[DEV0, DEV1], interrupted=False, set_device=[], cleanups=[], casts=[],
+                                  moves=[], deepclone_calls=[], deepclone_error=None, extra_fn=lambda x, n: x * 2.0 - 0.5,
+                                  extra=None)
+
+    mm = types.ModuleType("comfy.model_management")
+    mm.InterruptProcessingException = FakeInterrupt
+    mm.get_all_torch_devices = lambda exclude_current=False: list(state.devices)
+    mm.set_torch_device = lambda d: state.set_device.append((threading.current_thread().name, d))
+    mm.processing_interrupted = lambda: state.interrupted
+
+    def throw():
+        if state.interrupted:
+            state.interrupted = False
+            raise FakeInterrupt()
+    mm.throw_exception_if_processing_interrupted = throw
+    mm.is_oom = lambda e: isinstance(e, FakeOOM)
+
+    mg = types.ModuleType("comfy.multigpu")
+
+    def create(model, max_gpus, gpu_options=None, reuse_loaded=False):
+        state.deepclone_calls.append((max_gpus, reuse_loaded, model.calc_wrappers(),
+                                      model.model_options.get("model_function_wrapper")))
+        if state.deepclone_error is not None:
+            raise state.deepclone_error
+        n = model.clone()
+        state.extra = ExtraPatcher(state, DEV1)
+        n.additional["multigpu"] = [state.extra]
+        return n
+    mg.create_multigpu_deepclones = create
+
+    pe = types.ModuleType("comfy.patcher_extension")
+    pe.WrappersMP = types.SimpleNamespace(CALC_COND_BATCH="calc_cond_batch")
+    pe.merge_nested_dicts = _merge_nested_dicts
+
+    sm = types.ModuleType("comfy.samplers")
+    sm.cast_transformer_options = lambda options, device=None, dtype=None: state.casts.append((id(options), device))
+
+    mp = types.ModuleType("comfy.model_prefetch")
+    mp.cleanup_malloc_graph = lambda: state.cleanups.append(threading.current_thread().name)
+
+    for name, mod in (("model_management", mm), ("multigpu", mg), ("patcher_extension", pe), ("samplers", sm),
+                      ("model_prefetch", mp)):
+        setattr(comfy, name, mod)
+        monkeypatch.setitem(sys.modules, "comfy." + name, mod)
+
+    def move(value, device):
+        state.moves.append(device)
+        return value
+    monkeypatch.setattr(h3_module(), "_to_device", move)
+    monkeypatch.delenv("H3_TILE_GPUS_FORCE", raising=False)
+    return state
+
+
+def h3_module():
+    return sys.modules["h3_node_under_test"]
+
+
+def gpu_patch(h3, tile_gpus="all", fmt=None, tile_px=64, overlap_px=32, sigma_below=0.6, **opts):
+    return h3.H3TiledDetailSteps().patch(GpuPatcher(fmt=fmt), sigma_below, tile_px, overlap_px, 0.0,
+                                         tile_gpus=tile_gpus, **opts)[0]
+
+
+class HomeModel(Recorder):
+    """apply_model of the primary GPU; records the thread too."""
+
+    def __call__(self, x, t, **c):
+        self.calls.append((x, t, c, threading.current_thread().name))
+        return self.fn(x)
+
+
+def run_step(patched, home, x, sigma=0.233, c=None, n_conds=1, pool="pool-1", multigpu_options=None, cond=None,
+             primary_apply=None):
+    """One sampler step as core runs it with copies: the calc_cond_batch wrappers, then (for the primary GPU) the
+    model_function_wrapper with a transformer_options built from model_options, as _handle_batch does."""
+    clones = {DEV0: patched}
+    for m in patched.get_additional_models_with_key("multigpu"):
+        clones[m.load_device] = m
+    model_options = {"multigpu_clones": clones, "multigpu_thread_pool": pool,
+                     "transformer_options": {"sample_sigmas": torch.tensor(SCHEDULE)}}
+    if multigpu_options is not None:
+        model_options["multigpu_options"] = multigpu_options
+    conds = [[dict(cond or {"model_conds": {}})] for _ in range(n_conds)]
+    seen = {}
+
+    def executor(model_, conds_, x_in, timestep, options):
+        seen["options"] = options
+        to = _merge_nested_dicts({}, options["transformer_options"])
+        to.update({"cond_or_uncond": [0], "uuids": ["u0"], "sigmas": timestep, "multigpu_thread_device": DEV0})
+        cc = dict(c or {})
+        cc["transformer_options"] = to
+        seen["primary_options"] = to
+        seen["primary_snapshot"] = dict(to)
+        return patched.model_options["model_function_wrapper"](
+            home, {"input": x_in, "timestep": timestep, "c": cc, "cond_or_uncond": [0]})
+
+    # the primary copy's BaseModel: the apply_model core passes to the wrapper is its bound apply_model
+    patched.model = types.SimpleNamespace(apply_model=home if primary_apply is None else primary_apply)
+    fn = executor
+    for w in reversed(patched.calc_wrappers()):
+        fn = (lambda w, inner: lambda *a: w(inner, *a))(w, fn)
+    t = torch.full((x.shape[0],), sigma)
+    out = fn(None, conds, x, t, model_options)
+    run_step.seen = seen
+    return out
+
+
+def reference(h3, x, fn, c=None, fmt=None, sigma=0.233, **kw):
+    """Output of the same step with tile_gpus '1' (one GPU)."""
+    wrapper = gpu_patch(h3, tile_gpus="1", fmt=fmt, **kw).model_options["model_function_wrapper"]
+    cc = dict(c or {})
+    cc["transformer_options"] = {"sample_sigmas": torch.tensor(SCHEDULE)}
+    t = torch.full((x.shape[0],), sigma)
+    return wrapper(Recorder(fn), {"input": x, "timestep": t, "c": cc, "cond_or_uncond": [0]})
+
+
+def no_worker_threads():
+    return not any(th.name.startswith("H3TiledDetail") for th in threading.enumerate())
+
+
+def test_tile_gpus_default_imports_nothing(h3, monkeypatch):
+    for name in ("comfy", "comfy.multigpu", "comfy.model_management", "comfy.patcher_extension"):
+        monkeypatch.setitem(sys.modules, name, None)  # any import would raise
+    patched = gpu_patch(h3, tile_gpus="1")
+    assert patched.wrappers == {} and patched.additional == {}
+    x = torch.randn(1, 3, 1, 14, 21)
+    model = Recorder()
+    assert torch.allclose(call(patched.model_options["model_function_wrapper"], model, x), x * 2.0, atol=1e-5)
+    assert len(model.calls) == n_tiles_for(h3)
+
+
+def test_tile_gpus_setup(h3, gpus):
+    patched = gpu_patch(h3)
+    assert len(gpus.deepclone_calls) == 1
+    max_gpus, reuse, calc, unet = gpus.deepclone_calls[0]
+    # both wrappers are on the patcher handed to create_multigpu_deepclones, so the copies carry them too
+    assert max_gpus == 2 and reuse is True and len(calc) == 1 and unet is not None
+    assert len(patched.calc_wrappers()) == 1
+    assert patched.get_additional_models_with_key("multigpu") == [gpus.extra]
+
+
+@pytest.mark.parametrize("case", ["one_device", "no_cached_patcher_init", "no_copy"])
+def test_tile_gpus_setup_fallback(h3, gpus, caplog, case):
+    if case == "one_device":
+        gpus.devices = [DEV0]
+    elif case == "no_cached_patcher_init":
+        gpus.deepclone_error = RuntimeError("cached_patcher_init is not initialized")
+    with caplog.at_level(logging.INFO):
+        if case == "no_copy":
+            sys.modules["comfy.multigpu"].create_multigpu_deepclones = lambda model, max_gpus, reuse_loaded=False: model.clone()
+        patched = gpu_patch(h3)
+    warnings = [r.getMessage() for r in _warnings(caplog)]
+    assert len(warnings) == 1 and "tile_gpus 'all' is not available" in warnings[0]
+    assert patched.calc_wrappers() == [] and patched.get_additional_models_with_key("multigpu") == []
+    x = torch.randn(1, 3, 1, 14, 21)
+    model = HomeModel()
+    out = call(patched.model_options["model_function_wrapper"], model, x)
+    assert torch.equal(out, reference(h3, x, lambda v: v * 2.0, sigma=0.3))
+    assert len(model.calls) == n_tiles_for(h3)
+
+
+def _cases_5d():
+    return [torch.randn(1, 3, 1, h, w, generator=torch.Generator().manual_seed(h * 100 + w))
+            for h, w in [(14, 21), (15, 10), (7, 30), (16, 16), (13, 13)]]
+
+
+@pytest.mark.parametrize("x", _cases_5d(), ids=lambda x: "x".join(map(str, x.shape[-2:])))
+def test_tile_gpus_equals_one_gpu_5d(h3, gpus, x):
+    fn = lambda v: v * 2.0 - 0.5
+    gpus.extra_fn = lambda v, n: fn(v)
+    patched = gpu_patch(h3)
+    home = HomeModel(fn)
+    out = run_step(patched, home, x)
+    assert torch.equal(out, reference(h3, x, fn))
+    n = len(h3.tile_starts(x.shape[-2], 4, 2)[0]) * len(h3.tile_starts(x.shape[-1], 4, 2)[0])
+    extra = gpus.extra.model.calls
+    assert len(home.calls) + len(extra) == n and len(extra) > 0 and len(home.calls) > len(extra)
+    assert no_worker_threads()
+
+
+@pytest.mark.parametrize("hw", [(14, 21), (15, 10), (7, 30)])
+@pytest.mark.parametrize("B", [1, 2])
+def test_tile_gpus_equals_one_gpu_packed(h3, gpus, hw, B):
+    x, shapes, _, _ = make_packed(h3, B=B, H=hw[0], W=hw[1])
+    fn = lambda v: v * 0.5 + 1.0
+    gpus.extra_fn = lambda v, n: fn(v)
+    patched = gpu_patch(h3)
+    home = HomeModel(fn)
+    out = run_step(patched, home, x, c={"latent_shapes": shapes})
+    assert torch.equal(out, reference(h3, x, fn, c={"latent_shapes": shapes}))
+    assert len(gpus.extra.model.calls) > 0
+    for rec in gpus.extra.model.calls:
+        ts = rec["c"]["latent_shapes"]
+        assert ts[1] == shapes[1] and rec["x"].shape[-1] == sum(math.prod(s[1:]) for s in ts)
+
+
+@pytest.mark.parametrize("hw", [(20, 27), (9, 33), (16, 16)])
+def test_tile_gpus_equals_one_gpu_qwen(h3, gpus, hw):
+    x = torch.randn(1, 64, *hw)
+    fn = lambda v: v * 3.0 + 0.25
+    gpus.extra_fn = lambda v, n: fn(v)
+    refs = [torch.randn(1, 64, 8, 8)]
+    c = {"ref_latents": refs, "prefix_cache": {}}
+    patched = gpu_patch(h3, fmt=QwenImage21())
+    home = HomeModel(fn)
+    out = run_step(patched, home, x, c=c)
+    assert torch.equal(out, reference(h3, x, fn, c=c, fmt=QwenImage21()))
+    assert len(gpus.extra.model.calls) > 0
+    for rec in gpus.extra.model.calls:
+        assert rec["x"].ndim == 4
+        assert rec["c"]["prefix_cache"] is c["prefix_cache"]
+        assert all(torch.equal(a, b) for a, b in zip(rec["c"]["ref_latents"], refs))
+
+
+def test_assign_tiles(h3):
+    for n in range(1, 40):
+        a = h3.assign_tiles(n, [1.0, 0.72])
+        assert a == h3.assign_tiles(n, [1.0, 0.72])  # deterministic
+        want = h3.round_preserved([n / 1.72, n * 0.72 / 1.72])
+        assert [a.count(0), a.count(1)] == want
+        assert a[0] == 0
+        # interleaved: after any number of tiles each device is within one tile of its share
+        for i in range(1, n + 1):
+            assert abs(a[:i].count(1) - want[1] * i / n) < 1.0 + 1e-9
+    assert h3.assign_tiles(12, [1.0, 0.72]) == [0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0]
+    assert h3.assign_tiles(6, [1.0, 1.0, 1.0]) == [0, 1, 2, 0, 1, 2]
+
+
+def test_tile_speeds(h3):
+    assert h3.tile_speeds([DEV0, DEV1], None) == [1.0, 0.72]
+    # ComfyUI's own default (every device 1.0) counts as "no speeds set"
+    assert h3.tile_speeds([DEV0, DEV1], {DEV0: {"relative_speed": 1.0}, DEV1: {"relative_speed": 1.0}}) == [1.0, 0.72]
+    assert h3.tile_speeds([DEV0, DEV1], {DEV0: {"relative_speed": 2.0}, DEV1: {"relative_speed": 1.0}}) == [2.0, 1.0]
+    assert h3.tile_speeds([DEV0, DEV1], {DEV0: {"relative_speed": 2.0}}) == [1.0, 0.72]
+
+
+def test_tile_gpus_assignment_follows_speed(h3, gpus):
+    x = torch.randn(1, 3, 1, 14, 21)
+    n = n_tiles_for(h3)
+    patched = gpu_patch(h3)
+    tiles = [(y, xx) for y in h3.tile_starts(14, 4, 2)[0] for xx in h3.tile_starts(21, 4, 2)[0]]
+
+    for options, speeds in [(None, [1.0, 0.72]),
+                            ({DEV0: {"relative_speed": 1.0}, DEV1: {"relative_speed": 3.0}}, [1.0, 3.0])]:
+        gpus.extra = patched.get_additional_models_with_key("multigpu")[0]
+        gpus.extra.model.calls.clear()
+        home = HomeModel()
+        run_step(patched, home, x, multigpu_options=options)
+        plan = h3.assign_tiles(n, speeds)
+        want_extra = [tiles[i] for i, a in enumerate(plan) if a == 1]
+        got_extra = []
+        for rec in gpus.extra.model.calls:
+            got_extra.append(next(p for p in tiles if torch.equal(rec["x"], x[..., p[0]:p[0] + 4, p[1]:p[1] + 4])))
+        assert got_extra == want_extra
+        assert len(home.calls) == plan.count(0)
+
+
+def test_tile_gpus_worker_mirrors_core(h3, gpus):
+    x = torch.randn(1, 3, 1, 14, 21)
+    patched = gpu_patch(h3)
+    home = HomeModel()
+    run_step(patched, home, x, cond={"model_conds": {}, "hooks": "H"})
+    extra = gpus.extra.model.calls
+    assert extra and all(not rec["grad"] for rec in extra)
+    worker_threads = {rec["thread"] for rec in extra}
+    assert len(worker_threads) == 1 and next(iter(worker_threads)).startswith("H3TiledDetail")
+    assert (next(iter(worker_threads)), DEV1) in gpus.set_device
+    assert next(iter(worker_threads)) in gpus.cleanups
+    # home tiles run on the calling thread
+    assert {rec[3] for rec in home.calls} == {threading.current_thread().name}
+    to = extra[0]["c"]["transformer_options"]
+    assert to["from_hooks"] == "H" and to["multigpu_thread_device"] == DEV1
+    assert to["cond_or_uncond"] == [0] and to["uuids"] == ["u0"]
+    assert (id(to), DEV1) in gpus.casts
+    # the primary's transformer_options were not changed by the worker
+    seen = run_step.seen
+    assert seen["primary_options"] == seen["primary_snapshot"]
+    assert seen["primary_options"]["multigpu_thread_device"] == DEV0
+    assert all(rec[2]["transformer_options"] is seen["primary_options"] for rec in home.calls)
+    assert DEV1 in gpus.moves and DEV0 in gpus.moves  # inputs to the extra GPU, predictions back
+
+
+def test_tile_gpus_two_conds_do_not_split(h3, gpus):
+    x = torch.randn(1, 3, 1, 14, 21)
+    patched = gpu_patch(h3)
+    home = HomeModel()
+    out = run_step(patched, home, x, n_conds=2)
+    assert gpus.extra.model.calls == []
+    assert len(home.calls) == n_tiles_for(h3)
+    assert torch.equal(out, reference(h3, x, lambda v: v * 2.0))
+    # the conds reached core unchanged: no hand-off object in transformer_options
+    assert not any(k.startswith("h3_tiled_detail_split_") for k in run_step.seen["options"]["transformer_options"])
+    # one cond: split
+    home = HomeModel()
+    run_step(patched, home, x, n_conds=1)
+    assert len(gpus.extra.model.calls) > 0
+
+
+def test_tile_gpus_controlnet_does_not_split(h3, gpus, caplog):
+    x = torch.randn(1, 3, 1, 14, 21)
+    patched = gpu_patch(h3)
+    with caplog.at_level(logging.INFO):
+        for _ in range(2):
+            run_step(patched, HomeModel(), x, cond={"model_conds": {}, "control": object()})
+    assert gpus.extra.model.calls == []
+    assert len([r for r in _warnings(caplog) if "ControlNet" in r.getMessage()]) == 1
+
+
+def test_tile_gpus_no_copies_in_options(h3, gpus):
+    # sampler without multigpu_clones (for example the copies were not loaded): single GPU, no hand-off
+    x = torch.randn(1, 3, 1, 14, 21)
+    patched = gpu_patch(h3)
+    calc = patched.calc_wrappers()[0]
+    seen = {}
+
+    def executor(model_, conds, x_in, timestep, options):
+        seen["options"] = options
+        return "ran"
+    options = {"transformer_options": {}}
+    assert calc(executor, None, [[{}]], x, torch.tensor([0.2]), options) == "ran"
+    assert seen["options"] is options
+
+
+def test_tile_gpus_error_on_extra(h3, gpus):
+    x = torch.randn(1, 3, 1, 14, 21)
+
+    def bad(v, n):
+        if n == 2:
+            raise ValueError("boom")
+        return v * 2.0
+    gpus.extra_fn = bad
+    patched = gpu_patch(h3)
+    with pytest.raises(RuntimeError, match=r"tile \d+/\d+ on cuda:1 failed: ValueError: boom") as info:
+        run_step(patched, HomeModel(), x)
+    assert isinstance(info.value.__cause__, ValueError)
+    assert len(gpus.extra.model.calls) == 2
+    assert no_worker_threads()
+    assert any(name.startswith("H3TiledDetail") for name in gpus.cleanups)
+
+
+def test_tile_gpus_error_on_primary_joins_workers(h3, gpus):
+    x = torch.randn(1, 3, 1, 14, 21)
+
+    def bad(v):
+        raise ValueError("home failed")
+    patched = gpu_patch(h3)
+    with pytest.raises(ValueError, match="home failed"):
+        run_step(patched, HomeModel(bad), x)
+    assert no_worker_threads()
+
+
+def test_tile_gpus_oom_on_extra(h3, gpus, caplog):
+    x = torch.randn(1, 3, 1, 14, 21)
+    n = n_tiles_for(h3)
+    fn = lambda v: v * 2.0 - 0.5
+
+    def oom_second(v, k):
+        if k == 2:
+            raise FakeOOM("CUDA out of memory")
+        return fn(v)
+    gpus.extra_fn = oom_second
+    patched = gpu_patch(h3)
+    home = HomeModel(fn)
+    with caplog.at_level(logging.INFO):
+        out = run_step(patched, home, x)
+    assert torch.equal(out, reference(h3, x, fn))
+    extra = gpus.extra.model.calls
+    assert len(extra) == 2  # the second failed
+    assert len(home.calls) == n - 1
+    oom = [r.getMessage() for r in _warnings(caplog) if "out of memory" in r.getMessage()]
+    assert len(oom) == 1 and "cuda:1" in oom[0]
+    # later calls in the same run stay on the primary, without a second warning
+    home2 = HomeModel(fn)
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        out2 = run_step(patched, home2, x)
+    assert torch.equal(out2, reference(h3, x, fn))
+    assert len(extra) == 2 and len(home2.calls) == n
+    assert not [r for r in _warnings(caplog) if "out of memory" in r.getMessage()]
+    # a new sampling run (ComfyUI makes a new thread pool) tries the extra GPU again
+    gpus.extra_fn = lambda v, k: fn(v)
+    gpus.extra.model.fn = gpus.extra_fn
+    run_step(patched, HomeModel(fn), x, pool="pool-2")
+    assert len(extra) > 2
+    assert no_worker_threads()
+
+
+def test_tile_gpus_cancel_on_primary(h3, gpus):
+    x = torch.randn(1, 3, 1, 14, 21)
+    count = {"n": 0}
+    cancelled = threading.Event()
+
+    def home_fn(v):
+        count["n"] += 1
+        if count["n"] == 2:
+            gpus.interrupted = True
+            cancelled.set()
+        return v * 2.0
+
+    def extra_fn(v, k):
+        cancelled.wait(5)  # the worker's first tile ends after the cancel
+        return v * 2.0
+    gpus.extra_fn = extra_fn
+    patched = gpu_patch(h3)
+    with pytest.raises(FakeInterrupt):
+        run_step(patched, HomeModel(home_fn), x)
+    assert count["n"] == 2
+    assert len(gpus.extra.model.calls) == 1  # the worker stopped before its next tile
+    assert gpus.interrupted is False  # the flag was consumed by the raise, as ComfyUI does
+    assert no_worker_threads()
+
+
+def test_tile_gpus_cancel_on_extra(h3, gpus):
+    x = torch.randn(1, 3, 1, 14, 21)
+    release = threading.Event()
+
+    def extra_fn(v, k):
+        gpus.interrupted = True
+        release.set()
+        return v * 2.0
+
+    def home_fn(v):
+        release.wait(5)  # let the worker see the cancel first
+        return v * 2.0
+    gpus.extra_fn = extra_fn
+    patched = gpu_patch(h3)
+    with pytest.raises(FakeInterrupt):
+        run_step(patched, HomeModel(home_fn), x)
+    assert len(gpus.extra.model.calls) == 1
+    assert no_worker_threads()
+
+
+def test_tile_gpus_progress_and_logs(h3, gpus, caplog):
+    x = torch.randn(1, 3, 1, 14, 21)
+    n = n_tiles_for(h3)
+    patched = gpu_patch(h3)
+    with caplog.at_level(logging.INFO):
+        run_step(patched, HomeModel(), x, sigma=0.534)
+    updates = gpus_bar_updates()
+    assert [(v, t) for v, t, _ in updates] == [(4 * n + i, 6 * n) for i in range(1, n + 1)]
+    messages = [r.getMessage() for r in caplog.records]
+    tile_lines = [m for m in messages if m.startswith("Tile ")]
+    assert [m.split(" at ")[0] for m in tile_lines] == ["Tile %d/%d" % (i, n) for i in range(1, n + 1)]
+    plan = h3.assign_tiles(n, [1.0, 0.72])
+    for line, a in zip(tile_lines, plan):
+        assert (" on cuda:%d" % a) in line
+    assert "left" not in tile_lines[-1] and " left in this step" in tile_lines[0]
+    split = [m for m in messages if "tiles per GPU" in m]
+    assert split == ["Tiled step at sigma 0.534: tiles per GPU: cuda:0 %d, cuda:1 %d" % (plan.count(0), plan.count(1))]
+
+
+def gpus_bar_updates():
+    assert len(FakeBar.instances) == 1
+    return FakeBar.instances[0].updates
+
+
+def test_tile_gpus_progress_cancel(h3, gpus):
+    # the progress bar's interrupt (raised from update_absolute) still stops the step, with the workers joined
+    x = torch.randn(1, 3, 1, 14, 21)
+    FakeBar.fail_at = 2
+    patched = gpu_patch(h3)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        run_step(patched, HomeModel(), x)
+    assert no_worker_threads()
+
+
+@pytest.mark.parametrize("index,on_extra", [("1", True), ("0", False)])
+def test_tile_gpus_force_env(h3, gpus, monkeypatch, index, on_extra):
+    monkeypatch.setenv("H3_TILE_GPUS_FORCE", index)
+    x = torch.randn(1, 3, 1, 14, 21)
+    n = n_tiles_for(h3)
+    fn = lambda v: v * 2.0 - 0.5
+    gpus.extra_fn = lambda v, k: fn(v)
+    patched = gpu_patch(h3)
+    home = HomeModel(fn)
+    out = run_step(patched, home, x)
+    assert torch.equal(out, reference(h3, x, fn))
+    assert len(gpus.extra.model.calls) == (n if on_extra else 0)
+    assert len(home.calls) == (0 if on_extra else n)
+
+
+def test_tile_gpus_untiled_steps_untouched(h3, gpus):
+    x = torch.randn(1, 3, 1, 14, 21)
+    patched = gpu_patch(h3)
+    home = HomeModel()
+    out = run_step(patched, home, x, sigma=0.9)
+    assert len(home.calls) == 1 and home.calls[0][0] is x
+    assert gpus.extra.model.calls == []
+    assert torch.equal(out, x * 2.0)
+
+
+# ---- review fixes (F4) ----
+
+def tile_of(h3, x, crop, tile=4, overlap=2):
+    """Index (in tile order) of the 5-D tile whose input is `crop`."""
+    ys, th = h3.tile_starts(x.shape[-2], tile, overlap)
+    xs, tw = h3.tile_starts(x.shape[-1], tile, overlap)
+    for i, (y, xx) in enumerate((y, xx) for y in ys for xx in xs):
+        if torch.equal(crop, x[..., y:y + th, xx:xx + tw]):
+            return i
+    raise AssertionError("not a tile")
+
+
+def test_tile_gpus_earlier_wrapper_options_reach_extra(h3, gpus):
+    def previous(apply_model, args):
+        args["c"]["transformer_options"]["marker"] = "up"  # an earlier wrapper changes the call's options
+        return apply_model(args["input"], args["timestep"], **args["c"])
+    patched = h3.H3TiledDetailSteps().patch(GpuPatcher({"model_function_wrapper": previous}), 0.6, 64, 32, 0.0,
+                                            tile_gpus="all")[0]
+    x = torch.randn(1, 3, 1, 14, 21)
+    home = HomeModel()
+    run_step(patched, home, x)
+    extra = gpus.extra.model.calls
+    assert extra and all(rec["c"]["transformer_options"]["marker"] == "up" for rec in extra)
+    assert all(rec["c"]["transformer_options"]["multigpu_thread_device"] == DEV1 for rec in extra)
+    primary = run_step.seen["primary_options"]
+    assert primary["marker"] == "up" and primary["multigpu_thread_device"] == DEV0
+    assert all(rec[2]["transformer_options"] is primary for rec in home.calls)
+
+
+def test_tile_gpus_later_wrapper_keeps_one_gpu(h3, gpus, caplog):
+    x = torch.randn(1, 3, 1, 14, 21)
+    patched = gpu_patch(h3)
+    home = HomeModel()
+
+    def later(tx, t, **c):  # what a later node's wrapper hands to ours instead of the model's own apply_model
+        return home(tx, t, **c)
+    with caplog.at_level(logging.INFO):
+        for _ in range(2):
+            out = run_step(patched, later, x, primary_apply=home)
+    assert gpus.extra.model.calls == []
+    assert len(home.calls) == 2 * n_tiles_for(h3)
+    assert torch.equal(out, reference(h3, x, lambda v: v * 2.0))
+    assert len([r for r in _warnings(caplog) if "later node wraps" in r.getMessage()]) == 1
+
+
+def test_tile_gpus_window_holds_primary(h3, gpus):
+    # the extra GPU is stuck on its first tile (tile 1): the primary may not run ahead past tile 1 + window
+    x = torch.randn(1, 3, 1, 14, 21)
+    released = threading.Event()
+    timer = threading.Timer(0.5, released.set)
+
+    def extra_fn(v, k):
+        released.wait(5)
+        return v * 2.0
+    gpus.extra_fn = extra_fn
+    patched = gpu_patch(h3)
+    seen = []
+
+    def home_fn(v):
+        seen.append((tile_of(h3, x, v), released.is_set()))
+        return v * 2.0
+    timer.start()
+    out = run_step(patched, HomeModel(home_fn), x)
+    timer.join()
+    window = 4  # 2 tiles per GPU
+    early = [i for i, rel in seen if not rel]
+    assert early and max(early) < 1 + window
+    assert any(rel for _, rel in seen)
+    assert torch.equal(out, reference(h3, x, lambda v: v * 2.0))
+
+
+def test_tile_gpus_window_holds_worker(h3, gpus):
+    # the primary is stuck on tile 0: the extra GPU may not start a tile at or past 0 + window
+    x = torch.randn(1, 3, 1, 14, 21)
+    released = threading.Event()
+    timer = threading.Timer(0.5, released.set)
+    seen = []
+
+    def extra_fn(v, k):
+        seen.append((tile_of(h3, x, v), released.is_set()))
+        return v * 2.0
+    gpus.extra_fn = extra_fn
+    patched = gpu_patch(h3)
+
+    def home_fn(v):
+        if tile_of(h3, x, v) == 0:
+            released.wait(5)
+        return v * 2.0
+    timer.start()
+    out = run_step(patched, HomeModel(home_fn), x)
+    timer.join()
+    early = [i for i, rel in seen if not rel]
+    assert early == [1, 3]
+    assert torch.equal(out, reference(h3, x, lambda v: v * 2.0))
+    assert no_worker_threads()
+
+
+def test_tile_gpus_oom_in_worker_setup(h3, gpus, caplog):
+    x = torch.randn(1, 3, 1, 14, 21)
+    n = n_tiles_for(h3)
+    patched = gpu_patch(h3)
+    tries = []
+
+    def bad_hooks(hooks=None):
+        tries.append(hooks)
+        raise FakeOOM("CUDA out of memory")
+    gpus.extra.model.apply_hooks = bad_hooks
+    home = HomeModel()
+    with caplog.at_level(logging.INFO):
+        out = run_step(patched, home, x)
+        out2 = run_step(patched, HomeModel(), x)
+    assert torch.equal(out, reference(h3, x, lambda v: v * 2.0)) and torch.equal(out2, out)
+    assert len(home.calls) == n and gpus.extra.model.calls == []
+    assert len(tries) == 1  # dropped for the rest of the run
+    assert len([r for r in _warnings(caplog) if "out of memory on cuda:1" in r.getMessage()]) == 1
+
+
+def test_tile_gpus_oom_copying_back_is_the_primarys(h3, gpus, monkeypatch):
+    x = torch.randn(1, 3, 1, 14, 21)
+    patched = gpu_patch(h3)
+    move = h3._to_device
+
+    def failing_move(value, device):
+        if device == DEV0 and threading.current_thread().name.startswith("H3TiledDetail"):
+            raise FakeOOM("CUDA out of memory on the primary")
+        return move(value, device)
+    monkeypatch.setattr(h3, "_to_device", failing_move)
+    with pytest.raises(RuntimeError, match=r"failed on the primary GPU cuda:0 while copying its result back: FakeOOM"):
+        run_step(patched, HomeModel(), x)
+    assert no_worker_threads()
+    # the extra GPU was not dropped: the next call (same run) uses it again
+    monkeypatch.setattr(h3, "_to_device", move)
+    calls_before = len(gpus.extra.model.calls)
+    run_step(patched, HomeModel(), x)
+    assert len(gpus.extra.model.calls) > calls_before
+
+
+def test_tile_gpus_oom_building_packed_input_is_the_primarys(h3, gpus, monkeypatch):
+    x, shapes, _, _ = make_packed(h3)
+    patched = gpu_patch(h3)
+    pack = h3.pack_streams
+
+    def failing_pack(streams):
+        if threading.current_thread().name.startswith("H3TiledDetail"):
+            raise FakeOOM("CUDA out of memory on the primary")
+        return pack(streams)
+    monkeypatch.setattr(h3, "pack_streams", failing_pack)
+    with pytest.raises(RuntimeError, match=r"failed on the primary GPU cuda:0 while building its input"):
+        run_step(patched, HomeModel(lambda v: v * 0.5 + 1.0), x, c={"latent_shapes": shapes})
+    assert gpus.extra.model.calls == []
+    monkeypatch.setattr(h3, "pack_streams", pack)
+    run_step(patched, HomeModel(lambda v: v * 0.5 + 1.0), x, c={"latent_shapes": shapes})
+    assert len(gpus.extra.model.calls) > 0
+
+
+def test_tile_gpus_copy_events(h3, gpus, monkeypatch):
+    x = torch.randn(1, 3, 1, 14, 21)
+    made, waited = [], []
+
+    def make(pred):
+        token = ("event", len(made))
+        made.append((token, threading.current_thread().name))
+        return token
+    monkeypatch.setattr(h3, "_copy_ready_event", make)
+    monkeypatch.setattr(h3, "_wait_copy_ready",
+                        lambda event, device: waited.append((event, device, threading.current_thread().name)))
+    patched = gpu_patch(h3)
+    run_step(patched, HomeModel(), x)
+    extra = len(gpus.extra.model.calls)
+    assert len(made) == extra and all(name.startswith("H3TiledDetail") for _, name in made)
+    real = [w for w in waited if w[0] is not None]
+    # every copied tile is waited for once, on the main thread, on the primary GPU, in tile order
+    assert [w[0] for w in real] == [m[0] for m in made]
+    assert all(w[1] == DEV0 and w[2] == threading.current_thread().name for w in real)
+    assert len(waited) == n_tiles_for(h3)  # home tiles pass None
+
+
+def test_copy_event_helpers_on_cpu(h3):
+    assert h3._copy_ready_event(torch.zeros(2)) is None
+    h3._wait_copy_ready(None, DEV0)  # no-op without an event
+
+
+def test_tile_gpus_payload_per_tile(h3, gpus):
+    x = torch.randn(1, 3, 1, 14, 21)
+    payload = {"seed": 1}  # no layout: tile_conds itself would pass this dict on unchanged
+    patched = gpu_patch(h3)
+    home = HomeModel()
+    run_step(patched, home, x, c={"minimax_payload": payload})
+    got = [rec[2]["minimax_payload"] for rec in home.calls] + [rec["c"]["minimax_payload"] for rec in gpus.extra.model.calls]
+    assert len(got) == n_tiles_for(h3)
+    assert all(p == {"seed": 1} and p is not payload for p in got)
+    assert len({id(p) for p in got}) == len(got)
+    assert payload == {"seed": 1}
+
+
+def test_tile_gpus_interrupt_from_extra_model_stays_interrupt(h3, gpus):
+    # ComfyUI 0.48's InterruptProcessingException is a BaseException; it must reach the caller as itself
+    assert issubclass(FakeInterrupt, BaseException) and not issubclass(FakeInterrupt, Exception)
+    x = torch.randn(1, 3, 1, 14, 21)
+
+    def extra_fn(v, k):
+        raise FakeInterrupt()
+    gpus.extra_fn = extra_fn
+    patched = gpu_patch(h3)
+    with pytest.raises(FakeInterrupt):
+        run_step(patched, HomeModel(), x)
+    assert no_worker_threads()
